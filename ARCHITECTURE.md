@@ -1,7 +1,5 @@
 # Architecture
 
-This document describes the architecture of this repository.
-
 ## Project Overview
 
 FetchGate is a Firefox/LibreWolf WebExtension that bridges an external process to a live, logged-in browser tab. Two modes: execute authenticated `fetch()` calls (fetch mode) or run arbitrary JavaScript (JS mode) inside the tab, inheriting its full session state. Target platform: GNU/Linux only.
@@ -136,7 +134,7 @@ javac -d out src/*.java tests/*.java
 java  -cp out TestRunner
 
 # Python: run tests (no external dependencies)
-python3 host_py/test_fetchgate.py          # 26 tests — NM library
+python3 host_py/test_fetchgate.py          # 28 tests — NM library
 python3 host_py/test_fetchgate_tcp_host.py # 14 tests — Python TCP host
 ```
 
