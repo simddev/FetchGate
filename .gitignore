@@ -46,3 +46,5 @@ fg.py
 web-ext-artifacts/
 extension/.amo-upload-uuid
 *.xpi
+
+amo_upload.py
