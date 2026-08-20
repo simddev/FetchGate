@@ -222,6 +222,7 @@ function disarm(tabId, reason) {
     lastDisarmedTabId = tabId;
     browser.storage.local.remove('armedTabId');
     browser.browserAction.setBadgeText({ text: '', tabId });
+    if (port) port.disconnect();
     if (reason) notify('FetchGate Disarmed', reason);
     console.log('[FetchGate] Tab disarmed:', tabId);
 }
