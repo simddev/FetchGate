@@ -351,10 +351,14 @@ browser.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
                })
                .catch(e => {
                    console.error('[FetchGate] Re-inject after navigation failed:', e.message);
-                   // Same guard: disarm only if this tab is still the armed one.
-                   // Without this check, a stale catch() could call disarm() and clear
-                   // armedTabId even though a different tab was already armed successfully.
-                   if (tabId === armedTabId) {
+                   if (tabId !== armedTabId) return;
+                   // Only disarm when the tab is genuinely on a privileged page where
+                   // content-script injection is impossible (about:, chrome:, etc.).
+                   // For normal HTTPS pages, injection failures are transient (SPA
+                   // navigation mid-flight) and should not disrupt the armed state —
+                   // the existing content script usually still works.
+                   const url = tab.url || '';
+                   if (!url || /^(about:|chrome:|moz-extension:|resource:|file:)/.test(url)) {
                        disarm(tabId, 'The tab navigated to a restricted page - re-arm to continue.');
                    }
                });
