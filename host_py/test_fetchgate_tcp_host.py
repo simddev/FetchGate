@@ -12,8 +12,11 @@ from __future__ import annotations
 import json
 import os
 import socket
+import struct
+import subprocess
 import sys
 import threading
+import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -422,6 +425,210 @@ class TestMonitorNmPipe(unittest.TestCase):
             except OSError:
                 pass
             srv_b.close()
+
+
+# ── Process-level regression tests ────────────────────────────────────────────
+#
+# The two bugs these cover both shipped with the unit suite fully green, because
+# every other test exercises _monitor_nm_pipe in isolation and never observes the
+# real process. Both run the actual script as a subprocess on a scratch port.
+
+
+HOST_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                           "fetchgate_tcp_host.py")
+
+
+def _free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def _port_listening(port: int) -> bool:
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=0.5):
+            return True
+    except OSError:
+        return False
+
+
+def _port_bindable(port: int) -> bool:
+    """True if nothing holds the port. Binds instead of connecting."""
+    try:
+        with socket.socket() as s:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            s.bind(("127.0.0.1", port))
+            return True
+    except OSError:
+        return False
+
+
+def _wait_for_listening(p: subprocess.Popen, timeout: float = 5.0) -> bool:
+    """Wait for the host's startup banner on stderr.
+
+    Deliberately does NOT connect to the port. A connection would return from
+    srv.accept(), and a thread sitting blocked in accept() is the precise state
+    the zombie regression below needs to observe - probing with connect() makes
+    that test pass against the very bug it exists to catch.
+    """
+    seen = threading.Event()
+
+    def reader():
+        assert p.stderr is not None
+        for line in p.stderr:
+            if b"Listening on" in line:
+                seen.set()
+                return
+
+    threading.Thread(target=reader, daemon=True).start()
+    return seen.wait(timeout)
+
+
+def _wait_until(predicate, timeout: float, interval: float = 0.02) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(interval)
+    return predicate()
+
+
+def _spawn_host(port: int) -> subprocess.Popen:
+    env = dict(os.environ, FETCHGATE_TCP_PORT=str(port))
+    p = subprocess.Popen(
+        [sys.executable, HOST_SCRIPT],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        env=env,
+    )
+    assert p.stdin and p.stdout and p.stderr  # all three are PIPEs
+    return p
+
+
+def _reap(p: subprocess.Popen) -> None:
+    """Kill if still running, then close every pipe so no ResourceWarning leaks."""
+    if p.poll() is None:
+        p.kill()
+    p.wait(timeout=5)
+    for stream in (p.stdin, p.stdout, p.stderr):
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+
+class TestProcessLifecycle(unittest.TestCase):
+    """The host process itself must exit when the browser closes the NM pipe.
+
+    Regression: srv.close() from the monitor thread does not wake a thread already
+    blocked in accept(), so the process stayed alive holding the port. That shipped
+    in v0.3.1 and again in v0.3.2 while every unit test passed, because the unit
+    tests only assert on nm_dead and srv.fileno().
+    """
+
+    # Whether closing the socket happens to wake a blocked accept() is a kernel
+    # race: measured against the old blocking-accept code it hung on roughly a
+    # quarter to two fifths of runs. A single trial would therefore miss the
+    # regression more often than it caught it, so the cycle is repeated. At 15
+    # trials a buggy build gets through under ~1% of the time, and the test still
+    # finishes in about two seconds.
+    TRIALS = 15
+
+    def test_process_exits_and_frees_port_on_nm_eof(self):
+        for trial in range(1, self.TRIALS + 1):
+            port = _free_port()
+            p = _spawn_host(port)
+            try:
+                self.assertTrue(_wait_for_listening(p),
+                                f"trial {trial}: host never started listening")
+                assert p.stdin is not None
+                p.stdin.close()  # the browser disconnecting the NM port
+
+                # No connection is opened from here on. accept() must stay blocked
+                # so the host has to notice the closed pipe by itself; a probe
+                # connection would wake accept() and hide the bug.
+                self.assertTrue(
+                    _wait_until(lambda: p.poll() is not None, 5.0),
+                    f"trial {trial}: host process must exit after the NM pipe "
+                    f"closes - it is still running and holding port {port}",
+                )
+                self.assertTrue(_port_bindable(port),
+                                f"trial {trial}: host must release the TCP port")
+            finally:
+                _reap(p)
+
+
+class TestNoFalseEofUnderLoad(unittest.TestCase):
+    """Response traffic must never be mistaken for an NM disconnect.
+
+    Regression: the monitor inferred EOF from "stdin readable while no request
+    holds the lock". At the tail of a request the reply still makes stdin readable
+    exactly as fetch() releases the lock, so the host declared EOF and stopped
+    serving mid-session - after 3 to 24 requests depending on timing.
+    """
+
+    # The false-EOF window opens for an instant at the tail of each request, when
+    # the reply still makes stdin readable and fetch() has just dropped the lock.
+    # Hammering with no pause actually hides it - the lock is then held almost
+    # continuously, so the monitor rarely samples while it is free. Spacing
+    # requests near the monitor's own tick is what lands in the window: measured
+    # against the old code this reproduced within 3 to 24 requests.
+    REQUESTS = 60
+    GAP = 0.03
+
+    def test_sustained_requests_do_not_trigger_false_eof(self):
+        port = _free_port()
+        p = _spawn_host(port)
+        served = []
+
+        def browser():
+            """Answer NM requests the way the extension does."""
+            try:
+                while True:
+                    header = p.stdout.read(4)
+                    if len(header) < 4:
+                        return
+                    (length,) = struct.unpack("<I", header)
+                    msg = json.loads(p.stdout.read(length).decode())
+                    reply = json.dumps(
+                        {"__fg_id": msg["__fg_id"], "status": 200, "body": "{}"}
+                    ).encode()
+                    p.stdin.write(struct.pack("<I", len(reply)) + reply)
+                    p.stdin.flush()
+                    served.append(msg["__fg_id"])
+            except Exception:
+                return
+
+        try:
+            self.assertTrue(_wait_until(lambda: _port_listening(port), 5.0),
+                            "host never started listening")
+            threading.Thread(target=browser, daemon=True).start()
+
+            for i in range(1, self.REQUESTS + 1):
+                self.assertIsNone(
+                    p.poll(),
+                    f"host died after serving {len(served)} requests "
+                    f"(attempt {i}) - false EOF regression",
+                )
+                with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
+                    s.sendall((json.dumps({"method": "GET", "url": "/x"}) + "\n").encode())
+                    buf = b""
+                    while not buf.endswith(b"\n"):
+                        chunk = s.recv(65536)
+                        if not chunk:
+                            break
+                        buf += chunk
+                self.assertTrue(
+                    buf.endswith(b"\n"),
+                    f"request {i} got no reply - host stopped serving after "
+                    f"{len(served)} requests",
+                )
+                time.sleep(self.GAP)
+
+            self.assertIsNone(p.poll(), "host must survive sustained traffic")
+            self.assertEqual(len(served), self.REQUESTS)
+        finally:
+            _reap(p)
 
 
 # ── Entry point ───────────────────────────────────────────────────────────────

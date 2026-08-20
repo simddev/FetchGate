@@ -51,6 +51,7 @@ Notes
 """
 
 import json
+import os
 import select
 import socket
 import sys
@@ -63,7 +64,10 @@ sys.path.insert(0, str(Path(__file__).parent))
 from fetchgate import FetchGate, FetchGateError, FetchGateSizeError
 
 TCP_HOST = "127.0.0.1"
-TCP_PORT = 9919
+# 9919 is the port every caller expects. FETCHGATE_TCP_PORT overrides it so the
+# process-level tests can run against a real host without colliding with a live
+# browser session, and so a user with a port conflict has a way out.
+TCP_PORT = int(os.environ.get("FETCHGATE_TCP_PORT", "9919"))
 RECV_SIZE = 65536
 MAX_RECV_BYTES = 1_048_576  # reject before calling fg.fetch() to avoid false nm_dead
 POLL_INTERVAL = 0.05        # stdin-EOF and accept() tick; sets how fast we release the port
