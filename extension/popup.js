@@ -102,6 +102,7 @@ async function refreshShortcut() {
 
 let recording      = false;
 let autoarmEditing = false;
+let recordingCancel = null;
 
 function startRecording() {
     if (recording) return;
@@ -169,9 +170,11 @@ function startRecording() {
     }
 
     function cancel() { stop(); refreshShortcut(); }
+    recordingCancel = cancel;
 
     function stop() {
         recording = false;
+        recordingCancel = null;
         clearTimeout(autoCancel);
         shortcutVal.className = '';
         document.removeEventListener('keydown', onKey, true);
@@ -304,6 +307,7 @@ function renderAutoArm(url, enabled) {
 }
 
 function startAutoArmEdit(currentUrl, knownEnabled) {
+    if (recordingCancel) recordingCancel();
     autoarmEditing = true;
     autoarmRight.innerHTML = '';
 

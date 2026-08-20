@@ -157,6 +157,7 @@ def _monitor_nm_pipe(
         try:
             readable, _, _ = select.select([in_fd], [], [], 0.25)
         except (OSError, ValueError):
+            nm_dead.set()
             break  # fd is invalid; pipe already gone
         if not readable:
             continue

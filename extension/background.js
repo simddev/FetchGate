@@ -57,8 +57,8 @@ browser.storage.local.get(['armedTabId', 'autoArmUrl', 'autoArmEnabled']).then(a
     if (savedId != null) {
         try {
             await browser.tabs.get(savedId);
-            arm(savedId);
-            return;
+            await arm(savedId);
+            if (armedTabId !== null) return;
         } catch (_) {
             browser.storage.local.remove('armedTabId');
         }
@@ -294,7 +294,8 @@ browser.commands.onCommand.addListener((command) => {
 function syncAutoArmHostname() {
     if (!autoArmUrl) { autoArmHostname = null; return; }
     try {
-        autoArmHostname = new URL(autoArmUrl).hostname || null; // null for file:// ('')
+        const o = new URL(autoArmUrl).origin;
+        autoArmHostname = o !== 'null' ? o : null;
     } catch (_) {
         autoArmHostname = null;
     }
@@ -303,7 +304,7 @@ function syncAutoArmHostname() {
 function matchesAutoArm(tabUrl) {
     if (!autoArmHostname) return false;
     try {
-        return new URL(tabUrl).hostname === autoArmHostname;
+        return new URL(tabUrl).origin === autoArmHostname;
     } catch (_) {
         return false;
     }

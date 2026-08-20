@@ -375,6 +375,29 @@ class TestMonitorNmPipe(unittest.TestCase):
                 pass
             srv_b.close()
 
+    def test_invalid_fd_sets_nm_dead_and_closes_server(self):
+        """select() raising ValueError on invalid fd → nm_dead set + srv closed."""
+        nm_dead = threading.Event()
+        lock = threading.Lock()
+        srv_a, srv_b = socket.socketpair()
+        try:
+            t = threading.Thread(
+                target=_monitor_nm_pipe,
+                args=(nm_dead, lock, srv_a, -1),  # -1 is always invalid
+                daemon=True,
+            )
+            t.start()
+            t.join(timeout=3.0)
+            self.assertFalse(t.is_alive(), "monitor must exit after invalid fd")
+            self.assertTrue(nm_dead.is_set())
+            self.assertEqual(srv_a.fileno(), -1, "srv must be closed by monitor")
+        finally:
+            try:
+                srv_a.close()
+            except OSError:
+                pass
+            srv_b.close()
+
     def test_exits_promptly_when_nm_dead_already_set(self):
         """If nm_dead is already set before start, monitor exits without waiting on stdin."""
         r_fd, w_fd = os.pipe()
