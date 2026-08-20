@@ -42,7 +42,7 @@ Notes
   blocking - sees nm_dead and returns. Polling is required: closing a socket
   does not reliably wake a thread already blocked in accept().
   If a request is in flight, handle_client detects the broken pipe via
-  FetchGateError and sets nm_dead; the monitor notices within 0.25 s.
+  FetchGateError and sets nm_dead; the monitor notices within POLL_INTERVAL.
 - Do not write to sys.stdout after constructing FetchGate() - it is redirected
   to sys.stderr to protect the NM binary stream. All print() calls here go to
   stderr, which is what the Firefox Browser Console shows.
@@ -66,8 +66,12 @@ TCP_HOST = "127.0.0.1"
 TCP_PORT = 9919
 RECV_SIZE = 65536
 MAX_RECV_BYTES = 1_048_576  # reject before calling fg.fetch() to avoid false nm_dead
-BIND_TIMEOUT = 3.0          # keep retrying the bind this long before giving up
-BIND_RETRY_INTERVAL = 0.1   # gap between bind attempts
+POLL_INTERVAL = 0.05        # stdin-EOF and accept() tick; sets how fast we release the port
+BIND_TIMEOUT = 0.15         # keep retrying the bind this long before giving up
+                            # (~3x the measured release latency, and short enough that
+                            #  a doomed host dies well inside the extension's 400 ms
+                            #  confirmation timer)
+BIND_RETRY_INTERVAL = 0.02  # gap between bind attempts
 
 
 def _send(conn: socket.socket, obj: dict) -> None:
@@ -160,7 +164,7 @@ def _monitor_nm_pipe(
     """
     while not nm_dead.is_set():
         try:
-            readable, _, _ = select.select([in_fd], [], [], 0.25)
+            readable, _, _ = select.select([in_fd], [], [], POLL_INTERVAL)
         except (OSError, ValueError):
             nm_dead.set()
             break  # fd is invalid; pipe already gone
@@ -191,9 +195,15 @@ def serve(fg: FetchGate) -> None:
         srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         # Retry briefly rather than exiting on the first failure. When the port is
         # handed from one browser to another the previous host can still hold it for
-        # a moment - it notices its closed NM pipe on a 0.25 s poll, then its accept
-        # loop needs another tick to return. Exiting immediately turned that short
+        # a moment - it needs one POLL_INTERVAL tick to notice its closed NM pipe and
+        # another for its accept loop to return. Exiting immediately turned that short
         # overlap into "Native host disconnected" with an empty error.
+        #
+        # BIND_TIMEOUT must stay below the extension's 400 ms confirmation timer: a
+        # host that cannot get the port has to die before the extension concludes it
+        # is healthy, otherwise the badge sits on ON while nothing is listening.
+        # Keeping it short also means a real conflict - the other browser still armed -
+        # fails fast instead of stalling the UI.
         deadline = time.monotonic() + BIND_TIMEOUT
         while True:
             try:
@@ -222,7 +232,7 @@ def serve(fg: FetchGate) -> None:
         # the process stayed alive holding port 9919 after the NM pipe closed.
         while not nm_dead.is_set():
             try:
-                readable, _, _ = select.select([srv], [], [], 0.25)
+                readable, _, _ = select.select([srv], [], [], POLL_INTERVAL)
             except (OSError, ValueError):
                 break
             if not readable:
