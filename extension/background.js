@@ -26,6 +26,12 @@ let port = null;
 // Checked by onDisconnect to distinguish "host not found" from "host stopped".
 let hostConfirmed = false;
 
+// Pending 400 ms confirmation timer for the connection connect() most recently
+// opened. Module-scoped so disarm() can cancel it: calling port.disconnect()
+// ourselves does not fire our own onDisconnect, so a timer left running would
+// outlive its connection and mark a later one as confirmed.
+let confirmTimer = null;
+
 // The reason the tab was last disarmed, and which tab it was.
 // Only shown in the popup when the popup is open on that same tab,
 // so unrelated tabs see a neutral "No tab is currently armed." instead.
@@ -115,8 +121,10 @@ function connect() {
     // Capture armedTabId now: if the user arms a different tab before the timer fires,
     // armedTabId will have changed and we must not fire a stale "Armed" notification.
     hostConfirmed = false;
+    clearTimeout(confirmTimer);
     const armedTabAtConnect = armedTabId;
-    const confirmTimer = setTimeout(() => {
+    confirmTimer = setTimeout(() => {
+        confirmTimer = null;
         hostConfirmed = true;
         if (armedTabId !== null && armedTabId === armedTabAtConnect) {
             notify('FetchGate Armed', 'Tab is ready - requests will be routed through this tab.');
@@ -128,6 +136,7 @@ function connect() {
         // new connect() call), this is a stale callback from the old connection - ignore it.
         if (port !== thisPort) return;
         clearTimeout(confirmTimer);
+        confirmTimer = null;
         const err = thisPort.error;
         console.log('[FetchGate] Native host disconnected.', err ? err.message : '');
         port = null;
@@ -239,6 +248,12 @@ function disarm(tabId, reason, releaseHost = false) {
     if (releaseHost) {
         explicitlyDisarmedTabId = tabId;
         if (port) {
+            // Cancel the pending confirmation for the connection being torn down.
+            // disconnect() does not fire our own onDisconnect, so without this the
+            // timer survives and later sets hostConfirmed for whatever connection
+            // replaced it - making a host that never started report as "stopped".
+            clearTimeout(confirmTimer);
+            confirmTimer = null;
             // Null port eagerly so arm() called immediately after disarm() sees
             // port===null and calls connect() rather than skipping it.
             // The onDisconnect for the old port is suppressed by the thisPort guard
