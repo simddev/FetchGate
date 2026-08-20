@@ -253,7 +253,14 @@ function disarm(tabId, reason, releaseHost = false) {
 }
 
 function reconnect() {
-    if (armedTabId !== null && !port) connect();
+    if (armedTabId === null || port) return;
+    // Restore the ON badge before reconnecting: onDisconnect set it to ERR and
+    // connect() never touches the badge, so without this the badge stays ERR
+    // while the popup reads port as live and reports "Host: connected".
+    // If the host fails again, onDisconnect puts ERR back.
+    browser.browserAction.setBadgeText({ text: 'ON', tabId: armedTabId });
+    browser.browserAction.setBadgeBackgroundColor({ color: '#00aa00', tabId: armedTabId });
+    connect();
 }
 
 // Called by popup.js - let variables are not properties of window,
