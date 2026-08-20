@@ -99,8 +99,12 @@ function notify(title, message) {
 // ─── Native Messaging ────────────────────────────────────────────────────────
 
 function connect() {
-    port = browser.runtime.connectNative('fetchgate');
-    port.onMessage.addListener(onRequestFromHost);
+    // Capture this specific port object so the onDisconnect handler can guard against
+    // stale callbacks: if disarm() eagerly cleared port and arm() already called connect()
+    // again, the new port is a different object and this disconnect must be ignored.
+    const thisPort = browser.runtime.connectNative('fetchgate');
+    port = thisPort;
+    thisPort.onMessage.addListener(onRequestFromHost);
 
     // Reset confirmation state for this new connection.
     // Give the host 400 ms to stay alive as a fallback: if the host binary is
@@ -119,9 +123,12 @@ function connect() {
         }
     }, 400);
 
-    port.onDisconnect.addListener((p) => {
+    thisPort.onDisconnect.addListener((_) => {
+        // Guard: if port was already replaced (by disarm() nulling it eagerly or by a
+        // new connect() call), this is a stale callback from the old connection - ignore it.
+        if (port !== thisPort) return;
         clearTimeout(confirmTimer);
-        const err = p.error;
+        const err = thisPort.error;
         console.log('[FetchGate] Native host disconnected.', err ? err.message : '');
         port = null;
         if (armedTabId !== null) {
@@ -231,7 +238,15 @@ function disarm(tabId, reason, releaseHost = false) {
     browser.browserAction.setBadgeText({ text: '', tabId });
     if (releaseHost) {
         explicitlyDisarmedTabId = tabId;
-        if (port) port.disconnect();
+        if (port) {
+            // Null port eagerly so arm() called immediately after disarm() sees
+            // port===null and calls connect() rather than skipping it.
+            // The onDisconnect for the old port is suppressed by the thisPort guard
+            // inside connect()'s closure.
+            const oldPort = port;
+            port = null;
+            oldPort.disconnect();
+        }
     }
     if (reason) notify('FetchGate Disarmed', reason);
     console.log('[FetchGate] Tab disarmed:', tabId);
