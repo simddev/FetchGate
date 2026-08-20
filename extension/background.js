@@ -11,6 +11,11 @@ browser.runtime.onInstalled.addListener(({ reason }) => {
 // This is the single source of truth.
 let armedTabId = null;
 
+// Set when the user explicitly disarms a tab (releaseHost=true).
+// Auto-arm skips this tab until the user arms something else or the tab navigates
+// away from the configured auto-arm URL.
+let explicitlyDisarmedTabId = null;
+
 // The Native Messaging port to the native host (null = not connected).
 let port = null;
 
@@ -186,6 +191,8 @@ async function onRequestFromHost(msg) {
 // ─── Tab arming ──────────────────────────────────────────────────────────────
 
 async function arm(tabId) {
+    if (armedTabId !== null) return;
+    explicitlyDisarmedTabId = null;   // user is arming; lift the explicit-disarm suppression
     // Claim the slot synchronously before any await to prevent concurrent arm() calls
     // from both passing the armedTabId === null guard in onUpdated or the startup scan.
     // If injection fails, the slot is released so future auto-arm attempts can retry.
@@ -222,7 +229,10 @@ function disarm(tabId, reason, releaseHost = false) {
     lastDisarmedTabId = tabId;
     browser.storage.local.remove('armedTabId');
     browser.browserAction.setBadgeText({ text: '', tabId });
-    if (releaseHost && port) port.disconnect();
+    if (releaseHost) {
+        explicitlyDisarmedTabId = tabId;
+        if (port) port.disconnect();
+    }
     if (reason) notify('FetchGate Disarmed', reason);
     console.log('[FetchGate] Tab disarmed:', tabId);
 }
@@ -350,8 +360,14 @@ browser.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
                });
     }
 
-    if (changeInfo.status === 'complete' && armedTabId === null &&
-            autoArmEnabled && tab.url && matchesAutoArm(tab.url)) {
-        arm(tabId);
+    if (changeInfo.status === 'complete') {
+        if (tabId === explicitlyDisarmedTabId && tab.url && !matchesAutoArm(tab.url)) {
+            explicitlyDisarmedTabId = null;  // tab navigated away; lift suppression
+        }
+
+        if (armedTabId === null && autoArmEnabled && tab.url && matchesAutoArm(tab.url) &&
+                tabId !== explicitlyDisarmedTabId) {
+            arm(tabId);
+        }
     }
 });
