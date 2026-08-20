@@ -4,7 +4,7 @@
 
 The extension is the same regardless of which host you use. Install it first.
 
-Download **[fetchgate-0.3.2.xpi](https://github.com/simddev/FetchGate/releases/latest)**
+Download **[fetchgate-0.3.3.xpi](https://github.com/simddev/FetchGate/releases/latest)**
 from the Releases page, then install it using either method:
 
 - **Drag and drop:** drag the `.xpi` file into any Firefox or LibreWolf window
@@ -245,6 +245,30 @@ echo '{"method":"GET","url":"/robots.txt"}' | nc localhost 9919
 
 You should get back a single JSON line with `status`, `headers`, and `body`.
 
+### Changing the port
+
+The host listens on `9919` because that is the port every caller expects. If
+something else on your machine already owns it, set `FETCHGATE_TCP_PORT` in the
+native messaging manifest and point your callers at the same value:
+
+```json
+{
+  "name": "fetchgate",
+  "path": "/home/you/fetchgate/fetchgate_tcp_host.py",
+  "type": "stdio",
+  "allowed_extensions": ["fetchgate@localhost"]
+}
+```
+
+The browser does not pass environment variables through, so export it from a
+small wrapper script and point `path` at the wrapper instead:
+
+```bash
+#!/bin/bash
+export FETCHGATE_TCP_PORT=9920
+exec /home/you/fetchgate/fetchgate_tcp_host.py
+```
+
 ---
 
 ## Python embedded host
@@ -372,6 +396,20 @@ show up here.
 The extension thinks no tab is armed (background script state was lost, e.g.
 after an extension reload). Disarm and re-arm the tab by clicking the toolbar
 button twice.
+
+**Using two browsers (e.g. Firefox and LibreWolf):**
+
+Both browsers can have FetchGate installed, but only one host can hold port 9919
+at a time, so only one armed tab is live. Disarming in one browser shuts its host
+down and frees the port, and the next browser to arm picks it up.
+
+Arm one, disarm it, then arm the other - that works. Arming the second while the
+first is still armed does not: the second host cannot get the port, exits, and
+that browser shows **ERR**. Disarm the first and re-arm the second.
+
+Both browsers read the same manifest at
+`~/.mozilla/native-messaging-hosts/fetchgate.json`, so there is nothing to
+configure separately for each.
 
 **Switching between hosts:**
 
