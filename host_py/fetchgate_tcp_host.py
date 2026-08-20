@@ -66,6 +66,8 @@ TCP_HOST = "127.0.0.1"
 TCP_PORT = 9919
 RECV_SIZE = 65536
 MAX_RECV_BYTES = 1_048_576  # reject before calling fg.fetch() to avoid false nm_dead
+BIND_TIMEOUT = 3.0          # keep retrying the bind this long before giving up
+BIND_RETRY_INTERVAL = 0.1   # gap between bind attempts
 
 
 def _send(conn: socket.socket, obj: dict) -> None:
@@ -187,15 +189,25 @@ def serve(fg: FetchGate) -> None:
 
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as srv:
         srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        try:
-            srv.bind((TCP_HOST, TCP_PORT))
-        except OSError as exc:
-            print(
-                f"Cannot bind to {TCP_HOST}:{TCP_PORT}: {exc}\n"
-                "  → Is the Java host or another instance already running?",
-                file=sys.stderr,
-            )
-            sys.exit(1)
+        # Retry briefly rather than exiting on the first failure. When the port is
+        # handed from one browser to another the previous host can still hold it for
+        # a moment - it notices its closed NM pipe on a 0.25 s poll, then its accept
+        # loop needs another tick to return. Exiting immediately turned that short
+        # overlap into "Native host disconnected" with an empty error.
+        deadline = time.monotonic() + BIND_TIMEOUT
+        while True:
+            try:
+                srv.bind((TCP_HOST, TCP_PORT))
+                break
+            except OSError as exc:
+                if time.monotonic() >= deadline:
+                    print(
+                        f"Cannot bind to {TCP_HOST}:{TCP_PORT}: {exc}\n"
+                        "  → Is the Java host or another instance already running?",
+                        file=sys.stderr,
+                    )
+                    sys.exit(1)
+                time.sleep(BIND_RETRY_INTERVAL)
         srv.listen()
         print(f"Listening on {TCP_HOST}:{TCP_PORT}", file=sys.stderr)
 
