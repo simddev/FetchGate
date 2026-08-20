@@ -37,7 +37,10 @@ Notes
   Concurrent TCP clients are accepted and handled in threads; each waits for
   the lock before forwarding to the browser.
 - When Firefox closes the NM connection the process exits promptly: the
-  _monitor_nm_pipe thread detects stdin EOF and closes the server socket.
+  _monitor_nm_pipe thread detects stdin EOF, sets nm_dead and closes the
+  server socket, and the accept loop - which polls with select() rather than
+  blocking - sees nm_dead and returns. Polling is required: closing a socket
+  does not reliably wake a thread already blocked in accept().
   If a request is in flight, handle_client detects the broken pipe via
   FetchGateError and sets nm_dead; the monitor notices within 0.25 s.
 - Do not write to sys.stdout after constructing FetchGate() - it is redirected
@@ -202,7 +205,16 @@ def serve(fg: FetchGate) -> None:
             daemon=True,
         ).start()
 
-        while True:
+        # Poll rather than block in accept(): closing srv from the monitor thread
+        # does not reliably wake a thread already blocked in accept() on Linux, so
+        # the process stayed alive holding port 9919 after the NM pipe closed.
+        while not nm_dead.is_set():
+            try:
+                readable, _, _ = select.select([srv], [], [], 0.25)
+            except (OSError, ValueError):
+                break
+            if not readable:
+                continue
             try:
                 conn, _ = srv.accept()
             except OSError:
