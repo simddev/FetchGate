@@ -61,7 +61,7 @@ async function renderStatus() {
         statusLabel.textContent = 'Armed';
         statusDetail.innerHTML  = domain(armedTab) + '<br>Host: connected <span class="host-help">?</span>';
         setBtn('disarm', 'Disarm', () => {
-            bg.disarm(armedTabId, 'Tab has been disarmed.');
+            bg.disarm(armedTabId, 'Tab has been disarmed.', true);
             window.close();
         });
 
@@ -72,8 +72,8 @@ async function renderStatus() {
         statusDetail.innerHTML  = domain(armedTab) +
             '<br>Host: not running <span class="host-help">?</span>' +
             '<br><span style="color:#555;font-size:11px">Press ? for setup instructions.</span>';
-        setBtn('reconnect', 'Reconnect', async () => {
-            await bg.arm(armedTabId);
+        setBtn('reconnect', 'Reconnect', () => {
+            bg.reconnect();
             window.close();
         });
 

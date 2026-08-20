@@ -216,15 +216,19 @@ async function arm(tabId) {
     console.log('[FetchGate] Tab armed:', tabId);
 }
 
-function disarm(tabId, reason) {
+function disarm(tabId, reason, releaseHost = false) {
     armedTabId        = null;
     lastDisarmReason  = reason || null;
     lastDisarmedTabId = tabId;
     browser.storage.local.remove('armedTabId');
     browser.browserAction.setBadgeText({ text: '', tabId });
-    if (port) port.disconnect();
+    if (releaseHost && port) port.disconnect();
     if (reason) notify('FetchGate Disarmed', reason);
     console.log('[FetchGate] Tab disarmed:', tabId);
+}
+
+function reconnect() {
+    if (armedTabId !== null && !port) connect();
 }
 
 // Called by popup.js - let variables are not properties of window,
@@ -279,7 +283,7 @@ browser.commands.onCommand.addListener((command) => {
     browser.tabs.query({ active: true, currentWindow: true }).then(([tab]) => {
         if (!tab) return;
         if (armedTabId === tab.id && port !== null) {
-            disarm(tab.id, 'Tab has been disarmed.');
+            disarm(tab.id, 'Tab has been disarmed.', true);
         } else {
             if (armedTabId !== null) {
                 // Don't fire "switched" when reconnecting the same tab from ERR state.
@@ -314,7 +318,7 @@ function matchesAutoArm(tabUrl) {
 // If the armed tab is closed, clear state.
 browser.tabs.onRemoved.addListener((tabId) => {
     if (tabId === armedTabId) {
-        disarm(tabId, 'The armed tab was closed.');
+        disarm(tabId, 'The armed tab was closed.', true);
     }
 });
 
