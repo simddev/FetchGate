@@ -155,31 +155,43 @@ def _monitor_nm_pipe(
 ) -> None:
     """Set nm_dead and close srv when the NM stdin pipe reaches EOF.
 
-    Firefox only writes to stdin as a response to fg._write() calls.
-    When stdin is readable and no request is in flight (lock is free),
-    it must be EOF — Firefox closed the NM connection.
+    EOF is taken from POLLHUP, which a pipe reports only once every write end is
+    closed. Response data reports POLLIN instead, so a reply in flight can never
+    be mistaken for a disconnect.
 
-    Closing srv unblocks srv.accept() in serve(), letting the process exit
+    This used to infer EOF from "stdin is readable while no request holds the
+    lock". That inference is unsound: at the tail of a normal request the reply
+    still makes stdin readable just as fetch() releases the lock, so the monitor
+    would declare EOF and shut down a perfectly healthy host mid-session. It fired
+    after anywhere from 3 to 24 requests depending on timing.
+
+    lock is no longer consulted; it stays in the signature for the callers and
+    tests that pass it positionally.
+
+    Closing srv makes the accept loop in serve() return, letting the process exit
     promptly so a fresh NM host instance can bind port 9919 on reconnect.
     """
-    while not nm_dead.is_set():
-        try:
-            readable, _, _ = select.select([in_fd], [], [], POLL_INTERVAL)
-        except (OSError, ValueError):
-            nm_dead.set()
-            break  # fd is invalid; pipe already gone
-        if not readable:
-            continue
-        # stdin has data or EOF. If no request is in flight (lock free), it's EOF.
-        if not lock.acquire(blocking=False):
-            # A request is in flight; the data on stdin is a Firefox response.
-            # Sleep briefly so we don't spin while waiting for fg._read() to drain it.
+    try:
+        poller = select.poll()
+        poller.register(in_fd, select.POLLIN | select.POLLHUP | select.POLLERR)
+    except (OSError, ValueError):
+        nm_dead.set()  # fd is invalid; the pipe is already gone
+    else:
+        while not nm_dead.is_set():
+            try:
+                events = poller.poll(POLL_INTERVAL * 1000)
+            except (OSError, ValueError):
+                nm_dead.set()
+                break
+            if not events:
+                continue
+            _, ev = events[0]
+            if ev & (select.POLLHUP | select.POLLERR | select.POLLNVAL):
+                nm_dead.set()
+                break
+            # POLLIN only: a Firefox response for an in-flight request. fg._read()
+            # owns those bytes; pause briefly so we don't spin until it drains them.
             time.sleep(0.005)
-            continue
-        # Acquired the lock with stdin readable → NM pipe EOF.
-        nm_dead.set()
-        lock.release()
-        break
     try:
         srv.close()
     except OSError:
