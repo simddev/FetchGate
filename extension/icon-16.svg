@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48">
+  <title>FetchGate</title>
+
+  <!-- Toolbar build, used at 16 and 32. Same waists, spine positions and tail as
+       icon.svg. Two things differ, both because detail that is visible at 48 is
+       not visible here:
+
+       1. The head runs clear of the right brace instead of stopping short of its
+          waist. At 16 px the arrow's point has to break the blue silhouette or
+          the whole shape reads as a lozenge. The spike it would otherwise expose
+          is sub-pixel at this size, so nothing is lost.
+
+       2. The arms reach less far inward - 14 units apart here against 10 in
+          icon.svg. At 10 the arm ends are ~1 px apart once rendered, the curls
+          close, and the pair reads as a ring rather than two braces. Do not
+          narrow this gap to match icon.svg. -->
+
+  <path d="M6.5 24 H26" fill="none" stroke="#EA580C" stroke-width="10" stroke-linecap="round"/>
+
+  <path d="M17 9 Q13 9 13 16 Q13 22.5 8 24 Q13 25.5 13 32 Q13 39 17 39" fill="none" stroke="#3B82F6" stroke-width="7" stroke-linecap="round"/>
+  <path d="M31 9 Q35 9 35 16 Q35 22.5 40 24 Q35 25.5 35 32 Q35 39 31 39" fill="none" stroke="#3B82F6" stroke-width="7" stroke-linecap="round"/>
+
+  <path d="M24 24 H33" fill="none" stroke="#EA580C" stroke-width="10"/>
+  <polygon points="32,15 45,24 32,33" fill="#EA580C" stroke="#EA580C" stroke-width="3" stroke-linejoin="round"/>
+</svg>

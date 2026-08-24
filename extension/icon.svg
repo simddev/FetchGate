@@ -1,20 +1,24 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48">
   <title>FetchGate</title>
 
-  <!-- Orange arrow shaft - drawn first so the left gate post overlays it,
-       giving the impression the arrow is entering from the left. -->
-  <rect x="0" y="20" width="38" height="8" rx="1" fill="#EA580C"/>
+  <!-- Arrow shaft - drawn first so the left brace overlays it, giving the
+       impression the arrow passes behind the near brace. The round cap at
+       x=6.5 shows as a short tail to the left of that brace's waist. -->
+  <path d="M6.5 24 H24" fill="none" stroke="#EA580C" stroke-width="10" stroke-linecap="round"/>
 
-  <!-- Blue gate: posts 11px wide, crossbeam 11px tall, gap 9px.
-       Left post x=5 - 16, right post x=25 - 36, gap x=16 - 25. -->
-  <rect x="5"  y="5" width="11" height="38" rx="2" fill="#2563EB"/>
-  <rect x="25" y="5" width="11" height="38" rx="2" fill="#2563EB"/>
-  <rect x="5"  y="5" width="31" height="11" rx="2" fill="#2563EB"/>
+  <!-- Braces: 7-unit stroke, waist juts 5 units, arms 10 units apart.
+       Do not bring the arms closer than 8 - at a 7-unit stroke they touch
+       and the two braces fuse into a single shape. -->
+  <path d="M19 9 Q13 9 13 16 Q13 22.5 8 24 Q13 25.5 13 32 Q13 39 19 39" fill="none" stroke="#3B82F6" stroke-width="7" stroke-linecap="round"/>
+  <path d="M29 9 Q35 9 35 16 Q35 22.5 40 24 Q35 25.5 35 32 Q35 39 29 39" fill="none" stroke="#3B82F6" stroke-width="7" stroke-linecap="round"/>
 
-  <!-- Right portion of shaft - drawn after the gate so it overlaps the right
-       post. Starts 2px before the right post (x=25) to cover anti-aliasing. -->
-  <rect x="23" y="20" width="15" height="8" fill="#EA580C"/>
+  <!-- Shaft again, drawn after the braces so it crosses in front of the far
+       one. Behind the near brace, over the far one - that pair of overlaps is
+       the whole depth cue. -->
+  <path d="M22 24 H27" fill="none" stroke="#EA580C" stroke-width="10"/>
 
-  <!-- Arrowhead - base aligned to right post's right edge (x=36). -->
-  <polygon points="36,13 48,24 36,35" fill="#EA580C"/>
+  <!-- Head stops short of the right waist so the brace's spike stays visible.
+       This costs the arrow its clear point, which only matters below 48 -
+       see icon-16.svg, used for the toolbar sizes. -->
+  <polygon points="26,15 37,24 26,33" fill="#EA580C" stroke="#EA580C" stroke-width="3" stroke-linejoin="round"/>
 </svg>
