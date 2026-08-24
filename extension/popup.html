@@ -145,13 +145,19 @@
       align-items: center;
       gap: 4px;
     }
+    /* The URL sits on its own line under the label, so it gets the popup's
+       full width instead of the ~72px left over beside the controls. Collapses
+       when nothing is set, so the unset row keeps its original height. */
+    #autoarm-under { padding: 0 0 3px; }
+    #autoarm-under:empty { display: none; }
+
     #autoarm-url {
       font-family: monospace;
       font-size: 11px;
       background: #2e2e2e;
-      padding: 1px 5px;
+      padding: 2px 5px;
       border-radius: 3px;
-      max-width: 72px;
+      display: block;
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
@@ -177,8 +183,8 @@
       color: #e0e0e0;
       border: 1px solid #555;
       border-radius: 3px;
-      padding: 1px 4px;
-      width: 115px;
+      padding: 2px 4px;
+      width: 100%;
       outline: none;
     }
     #autoarm-input:focus { border-color: #226699; }
@@ -211,6 +217,7 @@
       <span>Auto-arm this URL</span>
       <span id="autoarm-right"></span>
     </div>
+    <div id="autoarm-under"></div>
   </div>
 
   <script src="popup.js"></script>

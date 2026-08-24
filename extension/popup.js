@@ -7,6 +7,7 @@ const actionBtn    = document.getElementById('action-btn');
 const shortcutVal  = document.getElementById('shortcut-val');
 const shortcutRow  = document.getElementById('shortcut-row');
 const autoarmRight = document.getElementById('autoarm-right');
+const autoarmUnder = document.getElementById('autoarm-under');
 
 // Module-level so all functions (including startRecording's closures) can reach it.
 let bg = null;
@@ -269,8 +270,12 @@ async function refreshAutoArm() {
     renderAutoArm(autoArmUrl || null, !!autoArmEnabled);
 }
 
+// The label row holds only the controls; the URL (or the edit field) goes on
+// the line beneath it, where it has the full popup width. Both containers must
+// be cleared on every render or a stale URL survives under a fresh state.
 function renderAutoArm(url, enabled) {
     autoarmRight.innerHTML = '';
+    autoarmUnder.innerHTML = '';
     if (!url) {
         const btn = document.createElement('span');
         btn.className = 'aa-btn';
@@ -303,13 +308,15 @@ function renderAutoArm(url, enabled) {
         }
     });
 
-    autoarmRight.append(urlSpan, changeBtn, toggleBtn);
+    autoarmRight.append(changeBtn, toggleBtn);
+    autoarmUnder.appendChild(urlSpan);
 }
 
 function startAutoArmEdit(currentUrl, knownEnabled) {
     if (recordingCancel) recordingCancel();
     autoarmEditing = true;
     autoarmRight.innerHTML = '';
+    autoarmUnder.innerHTML = '';
 
     const input = document.createElement('input');
     input.type = 'text';
@@ -328,7 +335,8 @@ function startAutoArmEdit(currentUrl, knownEnabled) {
         if (e.key === 'Escape') { autoarmEditing = false; refreshAutoArm(); }
     });
 
-    autoarmRight.append(input, saveBtn);
+    autoarmRight.appendChild(saveBtn);
+    autoarmUnder.appendChild(input);
     input.focus();
     if (currentUrl) input.select();
 }
