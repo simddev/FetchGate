@@ -249,7 +249,7 @@ Full step-by-step instructions for all hosts are in **[INSTALL.md](INSTALL.md)**
 
 ### Step 1 - Install the extension
 
-Download **[fetchgate-0.3.5.xpi](https://github.com/simddev/FetchGate/releases/latest)** from the Releases page, then install it in Firefox or LibreWolf using either method:
+Download **[fetchgate-0.3.6.xpi](https://github.com/simddev/FetchGate/releases/latest)** from the Releases page, then install it in Firefox or LibreWolf using either method:
 
 - **Drag and drop:** drag the `.xpi` file into any browser window and click **Add** when prompted.
 - **From the Add-ons Manager:** open `about:addons`, click the gear icon ⚙ → **Install Add-on From File**, and select the `.xpi`.
@@ -310,8 +310,12 @@ the popup was visible.
 
 ### Keyboard shortcut
 
-The default shortcut is **Ctrl+Shift+F**. It toggles arm/disarm on the active tab
+The default shortcut is **Ctrl+Alt+B**. It toggles arm/disarm on the active tab
 without opening the popup.
+
+Up to version 0.3.5 the default was Ctrl+Shift+F. Firefox 159 and newer use that
+combination to open the add-ons page, so it no longer reaches FetchGate. A
+shortcut you have set yourself stays as it is when you update.
 
 To change the shortcut: open the FetchGate popup → click the shortcut display
 at the bottom → press the new key combination. After saving, FetchGate asks you
@@ -327,7 +331,7 @@ Both hosts expose the same `localhost:9919` TCP interface. Usage is identical:
 
 1. Navigate to the site you want to query (log in if needed)
 2. Click the **FetchGate** toolbar button and then **Arm this tab**, or press
-   **Ctrl+Shift+F** - Firefox starts the host and the badge turns green **ON**
+   **Ctrl+Alt+B** - Firefox starts the host and the badge turns green **ON**
 3. From any terminal or program, send a JSON line to `localhost:9919`:
 
 ```bash
@@ -346,7 +350,7 @@ will return an error even on a healthy setup.
 
 1. Navigate to the target site (log in if needed)
 2. Click the **FetchGate** toolbar button and then **Arm this tab**, or press
-   **Ctrl+Shift+F** - Firefox immediately launches your Python script; the
+   **Ctrl+Alt+B** - Firefox immediately launches your Python script; the
    badge turns green **ON** while it runs
 3. Your script calls `fg.fetch()` and does whatever it needs with the results
 4. When the script exits, the badge shows **ERR** - this is normal
@@ -373,7 +377,7 @@ if "error" not in resp:
     sys.__stdout__.flush()
 ```
 
-Open the popup and click **Arm this tab** again, or press **Ctrl+Shift+F**, to re-run the script.
+Open the popup and click **Arm this tab** again, or press **Ctrl+Alt+B**, to re-run the script.
 
 ## Building and testing
 

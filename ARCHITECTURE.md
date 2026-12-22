@@ -160,7 +160,7 @@ When the armed tab navigates, `tabs.onUpdated` fires `executeScript` to re-injec
 
 ## Key Behaviours
 
-- User arms a tab via the toolbar popup (**Arm this tab** button) or keyboard shortcut (default **Ctrl+Shift+F**, configurable) - badge shows ON (green) or ERR (red)
+- User arms a tab via the toolbar popup (**Arm this tab** button) or keyboard shortcut (default **Ctrl+Alt+B**, configurable) - badge shows ON (green) or ERR (red)
 - Desktop notifications fire on arm, disarm, and native host disconnect
 - Only one tab can be armed at a time; arming a second tab disarms the first
 - Request timeout: 30 seconds (Java host only; Python host has no timeout)
