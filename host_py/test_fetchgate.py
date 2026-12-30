@@ -10,12 +10,14 @@ No external dependencies - standard library only.
 import io
 import json
 import struct
+import subprocess
 import sys
+import tempfile
 import unittest
 import os
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from fetchgate import FetchGate, FetchGateError, FetchGateSizeError
+from fetchgate import FetchGate, FetchGateError, FetchGateSizeError, FetchGateTimeoutError
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -298,6 +300,50 @@ class TestFetch(unittest.TestCase):
         self.assertEqual(decoded["url"], "/search?q=日本語")
 
 
+# ── fetch(timeout=...) ────────────────────────────────────────────────────────
+
+class TestFetchTimeout(unittest.TestCase):
+    """These need a real pipe: waiting with a time limit goes through select()."""
+
+    def setUp(self):
+        r, w = os.pipe()
+        self.fg = FetchGate.__new__(FetchGate)
+        self.fg._in, self.fg._out, self.fg._seq = os.fdopen(r, "rb"), io.BytesIO(), 0
+        self.browser = os.fdopen(w, "wb", buffering=0)
+        self.addCleanup(self.fg._in.close)
+        self.addCleanup(self.browser.close)
+
+    def test_no_reply_raises_timeout_error(self):
+        with self.assertRaises(FetchGateTimeoutError):
+            self.fg.fetch({"url": "/"}, timeout=0.05)
+
+    def test_reply_in_time_is_returned(self):
+        self.browser.write(nm_encode({"__fg_id": 1, "status": 200}))
+        self.assertEqual(self.fg.fetch({"url": "/"}, timeout=2), {"status": 200})
+
+    def test_late_reply_is_not_given_to_the_next_request(self):
+        with self.assertRaises(FetchGateTimeoutError):
+            self.fg.fetch({"url": "/slow"}, timeout=0.05)
+        # Both replies in one go: the second must not get stuck in a buffer that
+        # select() cannot see.
+        self.browser.write(nm_encode({"__fg_id": 1, "body": "late"}) + nm_encode({"__fg_id": 2, "body": "right"}))
+        self.assertEqual(self.fg.fetch({"url": "/next"}, timeout=2), {"body": "right"})
+
+    def test_timeout_in_the_middle_of_a_frame_does_not_lose_the_thread(self):
+        late = nm_encode({"__fg_id": 1, "body": "late"})
+        self.browser.write(late[:10])
+        with self.assertRaises(FetchGateTimeoutError):
+            self.fg.fetch({"url": "/slow"}, timeout=0.05)
+        self.browser.write(late[10:] + nm_encode({"__fg_id": 2, "body": "right"}))
+        self.assertEqual(self.fg.fetch({"url": "/next"}, timeout=2), {"body": "right"})
+
+    def test_lost_connection_is_not_reported_as_a_timeout(self):
+        self.browser.close()
+        with self.assertRaises(FetchGateError) as caught:
+            self.fg.fetch({"url": "/"}, timeout=2)
+        self.assertNotIsInstance(caught.exception, FetchGateTimeoutError)
+
+
 # ── sys.stdout redirect ───────────────────────────────────────────────────────
 
 class TestStdoutRedirect(unittest.TestCase):
@@ -333,6 +379,33 @@ class TestStdoutRedirect(unittest.TestCase):
         # After any FetchGate construction in other tests, __stdout__ should
         # still be a writable stream (not stderr, which is read-only in some envs)
         self.assertTrue(hasattr(sys.__stdout__, "write"))
+
+
+# ── example.py ────────────────────────────────────────────────────────────────
+
+class TestExampleScript(unittest.TestCase):
+    """The script users are told to copy has to work as it is.
+
+    Regression: it wrote the first result to sys.__stdout__, which is the connection
+    to Firefox. Firefox closed it, and every request after that failed.
+    """
+
+    def test_finishes_and_sends_nothing_but_requests(self):
+        script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "example.py")
+        replies = nm_encode({"__fg_id": 1, "status": 200, "statusText": "OK", "headers": {}, "body": "User-agent: *"}) \
+            + nm_encode({"__fg_id": 2, "result": "User-agent: *"})
+        with tempfile.TemporaryDirectory() as home:
+            p = subprocess.run([sys.executable, script], input=replies, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE, env=dict(os.environ, HOME=home), timeout=10)
+            self.assertEqual(p.returncode, 0, p.stderr.decode())
+            with open(os.path.join(home, "fetchgate_result.txt"), encoding="utf-8") as f:
+                self.assertEqual(f.read(), "User-agent: *")
+        sent, ids = p.stdout, []
+        while sent:
+            (length,) = struct.unpack("<I", sent[:4])
+            ids.append(json.loads(sent[4:4 + length])["__fg_id"])
+            sent = sent[4 + length:]
+        self.assertEqual(ids, [1, 2])
 
 
 # ── Entry point ───────────────────────────────────────────────────────────────

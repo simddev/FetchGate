@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """FetchGate Python TCP host.
 
-A pure-Python drop-in replacement for the Java host. This script runs as the
-Firefox Native Messaging host while simultaneously exposing the same TCP
-interface on localhost:9919 that the Java host provides. Any tool built for
-the Java host works without changes.
+A pure-Python replacement for the Java host. This script runs as the Firefox
+Native Messaging host while simultaneously exposing the same TCP interface on
+localhost:9919 that the Java host provides. The one difference: it closes the
+connection after each response, so callers open a new one for every request.
 
 Architecture
 ------------
@@ -17,7 +17,8 @@ Architecture
 
 Setup
 -----
-1. Make this file executable:
+1. Make this file executable. If you copy it elsewhere, copy fetchgate.py to the
+   same folder:
        chmod +x host_py/fetchgate_tcp_host.py
 
 2. Edit fetchgate_tcp_py.json (project root): set "path" to the absolute path
@@ -27,9 +28,9 @@ Setup
    fetchgate_py.json (embedded Python):
        cp fetchgate_tcp_py.json ~/.mozilla/native-messaging-hosts/fetchgate.json
 
-4. Arm a tab in Firefox - click the toolbar button. Firefox launches this
-   script, which prints "Listening on 127.0.0.1:9919" to stderr (visible in
-   the Firefox Browser Console) and waits for TCP connections.
+4. Arm a tab in Firefox - click the toolbar button, then "Arm this tab". Firefox
+   launches this script, which prints "Listening on 127.0.0.1:9919" to stderr
+   (visible in the Firefox Browser Console) and waits for TCP connections.
 
 Notes
 -----
@@ -46,8 +47,11 @@ Notes
 - Do not write to sys.stdout after constructing FetchGate() - it is redirected
   to sys.stderr to protect the NM binary stream. All print() calls here go to
   stderr, which is what the Firefox Browser Console shows.
-- No request timeout. If a request hangs, the TCP client can impose its own
-  socket timeout on the client side.
+- A request that gets no reply within 30 seconds is answered with an error, as
+  in the Java host. Without that limit it would hold the lock for good and block
+  every later caller. To change it, set the environment variable
+  FETCHGATE_TIMEOUT (in seconds), see "Changing the port or the timeout" in
+  INSTALL.md.
 """
 
 import json
@@ -61,13 +65,14 @@ from pathlib import Path
 
 # Allow importing fetchgate.py from the same directory, regardless of cwd.
 sys.path.insert(0, str(Path(__file__).parent))
-from fetchgate import FetchGate, FetchGateError, FetchGateSizeError
+from fetchgate import FetchGate, FetchGateError, FetchGateSizeError, FetchGateTimeoutError
 
 TCP_HOST = "127.0.0.1"
 # 9919 is the port every caller expects. FETCHGATE_TCP_PORT overrides it so the
 # process-level tests can run against a real host without colliding with a live
 # browser session, and so a user with a port conflict has a way out.
 TCP_PORT = int(os.environ.get("FETCHGATE_TCP_PORT", "9919"))
+REQUEST_TIMEOUT = float(os.environ.get("FETCHGATE_TIMEOUT", "30"))  # seconds; same as the Java host
 RECV_SIZE = 65536
 MAX_RECV_BYTES = 1_048_576  # reject before calling fg.fetch() to avoid false nm_dead
 POLL_INTERVAL = 0.05        # stdin-EOF and accept() tick; sets how fast we release the port
@@ -133,10 +138,14 @@ def handle_client(
                 _send(conn, {"error": "NM connection to Firefox is gone"})
                 return
             try:
-                resp = fg.fetch(req)
+                resp = fg.fetch(req, timeout=REQUEST_TIMEOUT)
             except FetchGateSizeError as exc:
                 # Request too large for NM - connection is alive, do NOT set nm_dead.
                 _send(conn, {"error": str(exc)})
+                return
+            except FetchGateTimeoutError as exc:
+                # The browser did not answer this one - connection is alive, do NOT set nm_dead.
+                _send(conn, {"error": f"{exc} after {REQUEST_TIMEOUT:g} s"})
                 return
             except FetchGateError as exc:
                 # NM pipe is broken - mark it so future clients fail fast.
@@ -156,6 +165,7 @@ def _monitor_nm_pipe(
     lock: threading.Lock,
     srv: socket.socket,
     in_fd: int,
+    discard_late_replies=None,
 ) -> None:
     """Set nm_dead and close srv when the NM stdin pipe reaches EOF.
 
@@ -169,8 +179,10 @@ def _monitor_nm_pipe(
     would declare EOF and shut down a perfectly healthy host mid-session. It fired
     after anywhere from 3 to 24 requests depending on timing.
 
-    lock is no longer consulted; it stays in the signature for the callers and
-    tests that pass it positionally.
+    lock plays no part in detecting EOF. It only tells whose data is waiting: while
+    a request holds it, its reply; otherwise a reply that came after its request had
+    timed out, which nobody will read any more. Those go to discard_late_replies(),
+    or they would stay in the pipe and keep this loop spinning until the next request.
 
     Closing srv makes the accept loop in serve() return, letting the process exit
     promptly so a fresh NM host instance can bind port 9919 on reconnect.
@@ -193,8 +205,13 @@ def _monitor_nm_pipe(
             if ev & (select.POLLHUP | select.POLLERR | select.POLLNVAL):
                 nm_dead.set()
                 break
-            # POLLIN only: a Firefox response for an in-flight request. fg._read()
+            # POLLIN only: a Firefox response. If a request is in flight, fg._read()
             # owns those bytes; pause briefly so we don't spin until it drains them.
+            if discard_late_replies is not None and lock.acquire(blocking=False):
+                try:
+                    discard_late_replies()
+                finally:
+                    lock.release()
             time.sleep(0.005)
     try:
         srv.close()
@@ -235,11 +252,11 @@ def serve(fg: FetchGate) -> None:
                     sys.exit(1)
                 time.sleep(BIND_RETRY_INTERVAL)
         srv.listen()
-        print(f"Listening on {TCP_HOST}:{TCP_PORT}", file=sys.stderr)
+        print(f"Listening on {TCP_HOST}:{TCP_PORT}", file=sys.stderr, flush=True)
 
         threading.Thread(
             target=_monitor_nm_pipe,
-            args=(nm_dead, lock, srv, fg._in.fileno()),
+            args=(nm_dead, lock, srv, fg._in.fileno(), fg._discard_late_replies),
             daemon=True,
         ).start()
 

@@ -20,8 +20,8 @@ import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from fetchgate import FetchGateError, FetchGateSizeError
-from fetchgate_tcp_host import _monitor_nm_pipe, _send, handle_client
+from fetchgate import FetchGateError, FetchGateSizeError, FetchGateTimeoutError
+from fetchgate_tcp_host import REQUEST_TIMEOUT, _monitor_nm_pipe, _send, handle_client
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -33,9 +33,11 @@ class MockFetchGate:
     def __init__(self, responses: list):
         self._responses = list(responses)
         self.calls: list[dict] = []
+        self.timeouts: list[float | None] = []
 
-    def fetch(self, spec: dict) -> dict:
+    def fetch(self, spec: dict, timeout: float | None = None) -> dict:
         self.calls.append(spec)
+        self.timeouts.append(timeout)
         if not self._responses:
             raise FetchGateError("no responses configured")
         r = self._responses.pop(0)
@@ -249,6 +251,15 @@ class TestHandleClientNMFailure(unittest.TestCase):
         resp = run_handle_client(req({"url": "/"}), fg, nm_dead=nm_dead)
         self.assertIn("error", resp)
         self.assertFalse(nm_dead.is_set())
+
+    def test_timeout_returns_error_without_setting_nm_dead(self):
+        # The browser did not answer one request. The next one may well work.
+        fg = MockFetchGate([FetchGateTimeoutError("timeout: no response from extension")])
+        nm_dead = threading.Event()
+        resp = run_handle_client(req({"url": "/"}), fg, nm_dead=nm_dead)
+        self.assertIn("timeout", resp["error"])
+        self.assertFalse(nm_dead.is_set())
+        self.assertEqual(fg.timeouts, [REQUEST_TIMEOUT])
 
     def test_fetchgate_error_sets_nm_dead_and_returns_error(self):
         fg = MockFetchGate([FetchGateError("NM pipe closed")])
@@ -493,8 +504,8 @@ def _wait_until(predicate, timeout: float, interval: float = 0.02) -> bool:
     return predicate()
 
 
-def _spawn_host(port: int) -> subprocess.Popen:
-    env = dict(os.environ, FETCHGATE_TCP_PORT=str(port))
+def _spawn_host(port: int, **extra_env: str) -> subprocess.Popen:
+    env = dict(os.environ, FETCHGATE_TCP_PORT=str(port), **extra_env)
     p = subprocess.Popen(
         [sys.executable, HOST_SCRIPT],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -629,6 +640,89 @@ class TestNoFalseEofUnderLoad(unittest.TestCase):
             self.assertEqual(len(served), self.REQUESTS)
         finally:
             _reap(p)
+
+
+class TestUnansweredRequest(unittest.TestCase):
+    """A request the browser never answers must not block the callers after it.
+
+    Regression: fetch() waited forever while holding the lock. One lost reply - the
+    armed tab navigating mid-request was enough - and every later caller hung as well.
+    """
+
+    def setUp(self):
+        self.port = _free_port()
+        self.p = _spawn_host(self.port, FETCHGATE_TIMEOUT="0.4")
+        self.addCleanup(_reap, self.p)
+        # If the bug is back these tests wait for a request that never comes. Killing
+        # the host turns that into a failure instead of a suite that hangs.
+        watchdog = threading.Timer(10, self.p.kill)
+        watchdog.start()
+        self.addCleanup(watchdog.cancel)
+        self.assertTrue(_wait_for_listening(self.p), "host never started listening")
+
+    def call(self, url: str) -> dict:
+        with socket.create_connection(("127.0.0.1", self.port), timeout=5) as s:
+            s.sendall(req({"url": url}))
+            return json.loads(s.makefile("rb").readline())
+
+    def next_request(self) -> dict:
+        (length,) = struct.unpack("<I", self.p.stdout.read(4))
+        return json.loads(self.p.stdout.read(length))
+
+    def reply(self, fg_id: int, body: str) -> None:
+        data = json.dumps({"__fg_id": fg_id, "body": body}).encode()
+        self.p.stdin.write(struct.pack("<I", len(data)) + data)
+        self.p.stdin.flush()
+
+    def test_caller_gets_an_error_and_the_next_one_gets_through(self):
+        answers = {}
+        callers = [threading.Thread(target=lambda u=u: answers.update({u: self.call(u)})) for u in ("/lost", "/next")]
+        callers[0].start()
+        self.assertIn("/lost", self.next_request()["req"])
+        callers[1].start()  # has to wait in line behind /lost
+        second = self.next_request()
+        self.assertIn("/next", second["req"])
+        self.reply(second["__fg_id"], "ok")
+        for t in callers:
+            t.join(timeout=5)
+        self.assertEqual(answers, {
+            "/lost": {"error": "timeout: no response from extension after 0.4 s"},
+            "/next": {"body": "ok"},
+        })
+
+    def test_late_reply_is_cleared_away_while_the_host_is_idle(self):
+        self.assertIn("timeout", self.call("/slow")["error"])
+        lost = self.next_request()
+        # Far more than fits in a pipe: writing it only ends if the host is reading,
+        # although no request is waiting for anything.
+        writer = threading.Thread(target=self.reply, args=(lost["__fg_id"], "x" * 900_000), daemon=True)
+        writer.start()
+        writer.join(timeout=5)
+        self.assertFalse(writer.is_alive(), "the late reply is stuck in the pipe")
+
+        answer = []
+        caller = threading.Thread(target=lambda: answer.append(self.call("/next")))
+        caller.start()
+        self.reply(self.next_request()["__fg_id"], "ok")
+        caller.join(timeout=5)
+        self.assertEqual(answer, [{"body": "ok"}])
+
+
+class TestLoopbackOnly(unittest.TestCase):
+
+    def test_port_is_closed_on_the_network_address(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            try:
+                s.connect(("192.0.2.1", 9))  # sends nothing, only picks the outgoing address
+                address = s.getsockname()[0]
+            except OSError:
+                self.skipTest("this machine has no network address")
+        port = _free_port()
+        p = _spawn_host(port)
+        self.addCleanup(_reap, p)
+        self.assertTrue(_wait_for_listening(p), "host never started listening")
+        with self.assertRaises(OSError):
+            socket.create_connection((address, port), timeout=1).close()
 
 
 # ── Entry point ───────────────────────────────────────────────────────────────
