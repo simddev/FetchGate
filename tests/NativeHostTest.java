@@ -1,6 +1,7 @@
 import java.io.*;
 import java.net.*;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.concurrent.*;
 
 /**
@@ -33,8 +34,20 @@ public class NativeHostTest {
 
         TestRunner.test("server binds to loopback address only", () -> {
             try (Fixture f = new Fixture()) {
-                try (Socket s = new Socket("127.0.0.1", f.host.getBoundPort())) {
+                int port = f.host.getBoundPort();
+                try (Socket s = new Socket("127.0.0.1", port)) {
                     Assert.isTrue(s.isConnected(), "should connect on 127.0.0.1");
+                }
+                // Through any other address of this machine - the ones the network
+                // can see - the port must be closed.
+                for (NetworkInterface nic : Collections.list(NetworkInterface.getNetworkInterfaces())) {
+                    for (InetAddress address : Collections.list(nic.getInetAddresses())) {
+                        if (address.isLoopbackAddress()) continue;
+                        try (Socket s = new Socket()) {
+                            s.connect(new InetSocketAddress(address, port), 500);
+                            throw new AssertionError("reachable from the network through " + address);
+                        } catch (IOException e) { /* expected */ }
+                    }
                 }
             }
         });
@@ -355,10 +368,51 @@ public class NativeHostTest {
             }
         });
 
-        TestRunner.test("non-object request (not starting with '{') returns error, connection stays open", () -> {
+        TestRunner.test("HTTP request from a web page: its body never reaches the browser", () -> {
+            // Any web page can make the browser POST to localhost. The host used to answer
+            // each header line with an error and read on, so a body that happened to be a
+            // valid request line was executed in the armed tab.
+            try (Fixture f = new Fixture()) {
+                String body = "{\"js\":\"return document.body.innerText\"}\r\n";
+                try (Socket s = new Socket("127.0.0.1", f.host.getBoundPort())) {
+                    s.getOutputStream().write(("POST / HTTP/1.1\r\nHost: localhost:9919\r\n"
+                            + "Content-Type: text/plain\r\nContent-Length: " + body.length()
+                            + "\r\n\r\n" + body).getBytes("UTF-8"));
+                    s.getOutputStream().flush();
+                    Thread.sleep(250);
+                    Assert.equal(0, f.hostRequestReader.available());
+                }
+                // The first thing the browser gets to see is the next real request.
+                String req = "{\"method\":\"GET\",\"url\":\"/real\"}";
+                Future<String> result = f.sendAsCaller(req);
+                int id = f.readForwardedId(req);
+                NativeMessaging.write(f.firefoxResponseWriter, Fixture.tagged("{\"status\":200}", id));
+                Assert.equal("{\"status\":200}", result.get(2, TimeUnit.SECONDS));
+            }
+        });
+
+        TestRunner.test("endless line is not kept in memory", () -> {
+            // 20 million characters and no newline. Only what could be forwarded may be kept.
+            Reader endless = new Reader() {
+                private int left = 20_000_000;
+                @Override public int read() { return left-- > 0 ? 'x' : -1; }
+                @Override public int read(char[] b, int off, int len) { throw new UnsupportedOperationException(); }
+                @Override public void close() {}
+            };
+            Assert.equal(NativeMessaging.MAX_MESSAGE_BYTES + 1, NativeHost.readRequestLine(endless).length());
+            Assert.isNull(NativeHost.readRequestLine(new StringReader("")), "EOF");
+
+            Reader lines = new StringReader("first\r\n\nlast");
+            Assert.equal("first\r", NativeHost.readRequestLine(lines)); // the caller strips it
+            Assert.equal("", NativeHost.readRequestLine(lines));
+            Assert.equal("last", NativeHost.readRequestLine(lines));     // no newline at the end
+            Assert.isNull(NativeHost.readRequestLine(lines), "EOF");
+        });
+
+        TestRunner.test("non-object request (not starting with '{') returns error and closes the connection", () -> {
             // The protocol requires JSON objects. Arrays, bare strings, and other JSON
-            // types are rejected with a descriptive error; the connection stays open
-            // so the caller can retry.
+            // types are rejected with a descriptive error. Nothing sent after them on the
+            // same connection may be executed - see the web page test above.
             try (Fixture f = new Fixture()) {
                 try (Socket s = new Socket("127.0.0.1", f.host.getBoundPort());
                      PrintWriter    out = new PrintWriter(new OutputStreamWriter(s.getOutputStream(), "UTF-8"), true);
@@ -369,14 +423,18 @@ public class NativeHostTest {
                     Assert.notNull(reply, "caller must receive an error response");
                     Assert.contains(reply, "error");
 
-                    // Connection must still be open - a valid follow-up request must work.
-                    String req      = "{\"method\":\"GET\",\"url\":\"/retry\"}";
-                    String expected = "{\"status\":200,\"body\":\"ok\"}";
-                    out.println(req);
-                    int id = Fixture.extractFgId(NativeMessaging.read(f.hostRequestReader));
-                    NativeMessaging.write(f.firefoxResponseWriter, Fixture.tagged(expected, id));
-                    Assert.equal(expected, in.readLine());
+                    s.setSoTimeout(500);
+                    Assert.isNull(in.readLine(), "the host must close the connection");
+                    out.println("{\"method\":\"GET\",\"url\":\"/ignored\"}");
                 }
+
+                // A new connection works as usual.
+                String req      = "{\"method\":\"GET\",\"url\":\"/retry\"}";
+                String expected = "{\"status\":200,\"body\":\"ok\"}";
+                Future<String> result = f.sendAsCaller(req);
+                int id = f.readForwardedId(req);
+                NativeMessaging.write(f.firefoxResponseWriter, Fixture.tagged(expected, id));
+                Assert.equal(expected, result.get(2, TimeUnit.SECONDS));
             }
         });
 

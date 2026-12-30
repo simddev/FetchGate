@@ -158,7 +158,13 @@ public class NativeHost {
                                       /*autoFlush=*/ true)) {
 
             String request;
-            while ((request = in.readLine()) != null) {
+            while ((request = readRequestLine(in)) != null) {
+                if (request.length() > NativeMessaging.MAX_MESSAGE_BYTES) {
+                    log("Rejecting oversized request: " + truncate(request));
+                    out.println("{\"error\":\"Request too large (exceeds 1 MB)\"}");
+                    break;
+                }
+
                 // Normalise: strip leading/trailing whitespace before any further handling.
                 // buildEnvelope() assumes the JSON starts with '{'; without this strip a request
                 // like " {...}" would produce {"__fg_id":N,{...}} - malformed JSON.
@@ -169,10 +175,14 @@ public class NativeHost {
                 // start with '{' (not an object) or doesn't end with '}' (incomplete/truncated).
                 // buildEnvelope() assumes these invariants; structural validity of the inner
                 // JSON is checked by JavaScript's JSON.parse() in background.js.
+                //
+                // Security: never read on after a line like this. Any web page can make the
+                // browser send an HTTP request to this port. Its headers are all rejected
+                // here, but its body can be a perfectly valid request line.
                 if (!request.startsWith("{") || !request.endsWith("}")) {
                     log("Rejecting malformed request (not a complete JSON object): " + truncate(request));
                     out.println("{\"error\":\"invalid request: expected a complete JSON object\"}");
-                    continue; // keep the connection open; the caller can retry
+                    break;
                 }
 
                 log("← Caller: " + truncate(request));
@@ -250,6 +260,22 @@ public class NativeHost {
         } catch (Exception e) {
             log("Error handling caller: " + e);
         }
+    }
+
+    /**
+     * Read up to the next newline, like BufferedReader.readLine(), but without keeping
+     * more of the line in memory than could be forwarded: the host would otherwise run
+     * out of memory on a caller that never sends a newline. The rest is read and dropped,
+     * and the result is then just over MAX_MESSAGE_BYTES long. Returns null at EOF.
+     */
+    static String readRequestLine(Reader in) throws IOException {
+        StringBuilder line = new StringBuilder();
+        int c;
+        while ((c = in.read()) != -1) {
+            if (c == '\n') return line.toString();
+            if (line.length() <= NativeMessaging.MAX_MESSAGE_BYTES) line.append((char) c);
+        }
+        return line.length() > 0 ? line.toString() : null;
     }
 
     /**
