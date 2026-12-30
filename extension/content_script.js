@@ -7,16 +7,46 @@
     // second executeScript call hits this check and returns early. Because
     // NM_LIMIT_BYTES is declared inside the IIFE (not at file scope), re-injection
     // does not produce a "redeclaration of const" SyntaxError before this line runs.
-    if (window.__fetchGateInstalled) return;
+    // The returned origin tells background.js that the script really is in place here,
+    // and which site this is.
+    if (window.__fetchGateInstalled) return location.origin;
     window.__fetchGateInstalled = true;
+
+    // The reply functions of the requests this page is still working on. Once the page
+    // goes away its scripts are stopped (or frozen in the back/forward cache) and would
+    // never answer. Callers wait in line for the host, so a missing answer holds up all
+    // of them: give one while there is still time.
+    const unanswered = new Set();
+    window.addEventListener('pagehide', (event) => {
+        if (!event.isTrusted) return; // sent by the page's own code, not a real navigation
+        for (const sendResponse of unanswered) {
+            sendResponse({ error: 'the tab navigated away before the request finished' });
+        }
+        unanswered.clear();
+    }, true);
 
     // Web pages cannot reach runtime.onMessage in a content script (Firefox
     // enforces isolation), so no sender-origin check is needed here.
     browser.runtime.onMessage.addListener((request, _sender, sendResponse) => {
         const work = (request.js != null) ? executeJs(request) : executeFetch(request);
-        work.then(sendResponse).catch(e => sendResponse({ error: e.message }));
+        unanswered.add(sendResponse);
+        work.catch(e => ({ error: errorText(e) })).then(reply => {
+            if (unanswered.delete(sendResponse)) sendResponse(reply);
+        });
         return true; // keep the message channel open while the Promise resolves
     });
+
+    // Code can throw anything, not just Error objects. Always return some text: an error
+    // field without a value is dropped from the JSON, leaving the caller with a bare {}.
+    function errorText(e) {
+        try {
+            if (e?.message && typeof e.message === 'string') return e.message;
+            const json = typeof e === 'object' ? JSON.stringify(e) : undefined;
+            return (json && json !== '{}' ? json : String(e)) || 'unknown error';
+        } catch (_) {
+            return 'unknown error';
+        }
+    }
 
     async function executeJs(spec) {
         try {
@@ -53,7 +83,11 @@
                 try {
                     serialized = JSON.stringify(result);
                 } catch (e) {
-                    return { error: 'result could not be serialized: ' + e.message };
+                    return { error: 'result could not be serialized: ' + errorText(e) };
+                }
+                // Functions and symbols have no JSON form: stringify returns undefined.
+                if (serialized === undefined) {
+                    return { error: 'result could not be serialized: it is a ' + typeof result };
                 }
             }
 
@@ -66,7 +100,7 @@
 
             return reply;
         } catch (e) {
-            return { error: e.message };
+            return { error: errorText(e) };
         }
     }
 
@@ -85,8 +119,8 @@
             const url = new URL(spec.url, location.href).href;
             const response = await fetch(url, init);
 
-            // Headers with multiple values (e.g. Set-Cookie) are collapsed to the
-            // last value. Sufficient for JSON/HTML API use cases.
+            // A header that was sent several times arrives as one, joined with ", ".
+            // Set-Cookie never arrives: the browser hides it from scripts.
             // Object.create(null) avoids silent data loss for a header literally
             // named "__proto__" (assigning to __proto__ on {} is a no-op).
             const headers = Object.create(null);
@@ -118,7 +152,9 @@
 
             return reply;
         } catch (e) {
-            return { error: e.message };
+            return { error: errorText(e) };
         }
     }
+
+    return location.origin;
 })();

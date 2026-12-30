@@ -15,7 +15,9 @@ let currentTab = null;
 
 async function init() {
     bg = await browser.runtime.getBackgroundPage();
-    currentTab = await bg.getActiveTab();
+    // The tab in the window this popup belongs to. Ask from here, not from the background
+    // page: with several windows open, only the popup knows which one it is in.
+    [currentTab] = await browser.tabs.query({ active: true, currentWindow: true });
 
     await renderStatus();
 
@@ -35,7 +37,7 @@ async function init() {
 }
 
 async function renderStatus() {
-    const { armedTabId, portConnected, lastDisarmReason, lastDisarmedTabId } = bg.getState();
+    const { armedTabId, arming, portConnected, lastDisarmReason, lastDisarmedTabId } = bg.getState();
 
     let armedTab = null;
     if (armedTabId !== null) {
@@ -52,7 +54,17 @@ async function renderStatus() {
         const onDisarmedTab = currentTab && currentTab.id === lastDisarmedTabId;
         statusDetail.textContent = (onDisarmedTab && lastDisarmReason) || 'No tab is currently armed.';
         setBtn('arm', 'Arm this tab', async () => {
-            if (currentTab) await bg.arm(currentTab.id);
+            if (currentTab) await bg.armByUser(currentTab.id);
+            window.close();
+        });
+
+    } else if (onThisTab && arming) {
+        // ── Arming - this tab, page still loading ─────────────────
+        setDot('disarmed');
+        statusLabel.textContent = 'Arming…';
+        statusDetail.innerHTML  = domain(armedTab) + '<br>Waiting for the page to load.';
+        setBtn('disarm', 'Cancel', () => {
+            bg.disarm(armedTabId, 'Arming was cancelled.', true);
             window.close();
         });
 
@@ -80,16 +92,17 @@ async function renderStatus() {
 
     } else if (onOtherTab) {
         // ── Armed - different tab ─────────────────────────────────
-        setDot(portConnected ? 'armed' : 'error');
-        statusLabel.textContent = 'Armed (other tab)';
+        setDot(arming ? 'disarmed' : portConnected ? 'armed' : 'error');
+        statusLabel.textContent = arming ? 'Arming… (other tab)' : 'Armed (other tab)';
         statusDetail.innerHTML  = domain(armedTab) +
-            (portConnected
+            (arming
+                ? '<br>Waiting for the page to load.'
+                : portConnected
                 ? '<br>Host: connected <span class="host-help">?</span>'
                 : '<br>Host: not running <span class="host-help">?</span>' +
                   '<br><span style="color:#555;font-size:11px">Press ? for setup instructions.</span>');
         setBtn('switch', 'Arm this tab instead', async () => {
-            bg.disarm(armedTabId, 'Switched to a different tab.');
-            if (currentTab) await bg.arm(currentTab.id);
+            if (currentTab) await bg.armByUser(currentTab.id);
             window.close();
         });
     }
