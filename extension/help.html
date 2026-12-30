@@ -194,8 +194,8 @@
       </tr>
       <tr>
         <td>Persistent server</td>
-        <td>Yes - stays running until Firefox exits</td>
-        <td>Yes - stays running until Firefox exits</td>
+        <td>Yes - runs while a tab is armed</td>
+        <td>Yes - runs while a tab is armed</td>
         <td>No - script runs once and exits</td>
       </tr>
       <tr>
@@ -206,7 +206,7 @@
       </tr>
     </tbody>
   </table>
-  <div class="note">Only one host can be active at a time. All three install to the same file: <code>~/.mozilla/native-messaging-hosts/fetchgate.json</code>. To switch hosts, overwrite that file with the other template and reload the extension in <code>about:debugging</code>.</div>
+  <div class="note">Only one host can be active at a time. All three install to the same file: <code>~/.mozilla/native-messaging-hosts/fetchgate.json</code>. To switch hosts, see <a href="#switching">Switching between hosts</a>.</div>
 
   <h2 id="java">Java host</h2>
   <p>A persistent TCP server on <code>localhost:9919</code>. Callers connect from any language. Can run directly with a JDK or via Docker (no JDK needed).</p>
@@ -279,7 +279,7 @@ exec docker run --rm -i --network=host fetchgate</code></pre>
   <p>You should get back one JSON line with <code>status</code>, <code>headers</code>, and <code>body</code>. <code>timeout 3</code> is needed because the Java host keeps connections open - without it, <code>nc</code> hangs waiting for more data after the response.</p>
 
   <h2 id="python-tcp">Python TCP host</h2>
-  <p>A pure-Python drop-in replacement for the Java host. Same TCP interface on <code>localhost:9919</code> - any caller that works with the Java host works unchanged. No JDK needed.</p>
+  <p>A pure-Python replacement for the Java host. Same TCP interface on <code>localhost:9919</code>, with one difference: it closes the connection after each response, so a caller has to open a new one for every request. No JDK needed.</p>
 
   <div class="steps">
     <div class="step">
@@ -288,7 +288,7 @@ exec docker run --rm -i --network=host fetchgate</code></pre>
         <strong>Get the script</strong>
         <pre><code>git clone https://github.com/simddev/FetchGate
 chmod +x FetchGate/host_py/fetchgate_tcp_host.py</code></pre>
-        <p>Or copy <code>host_py/fetchgate_tcp_host.py</code> to a permanent location and <code>chmod +x</code> it there.</p>
+        <p>Or copy <code>host_py/fetchgate_tcp_host.py</code> and <code>host_py/fetchgate.py</code> to the same permanent folder and <code>chmod +x</code> the first one there.</p>
       </div>
     </div>
     <div class="step">
@@ -296,7 +296,7 @@ chmod +x FetchGate/host_py/fetchgate_tcp_host.py</code></pre>
       <div class="step-body">
         <strong>Register the native host</strong>
         <pre><code>mkdir -p ~/.mozilla/native-messaging-hosts
-cp fetchgate_tcp_py.json ~/.mozilla/native-messaging-hosts/fetchgate.json</code></pre>
+cp FetchGate/fetchgate_tcp_py.json ~/.mozilla/native-messaging-hosts/fetchgate.json</code></pre>
         <p>Set <code>path</code> to the absolute path of <code>fetchgate_tcp_host.py</code>:</p>
         <pre><code>"path": "/absolute/path/to/fetchgate_tcp_host.py"</code></pre>
       </div>
@@ -314,8 +314,11 @@ cp fetchgate_tcp_py.json ~/.mozilla/native-messaging-hosts/fetchgate.json</code>
     <div class="step">
       <div class="step-num">1</div>
       <div class="step-body">
-        <strong>Copy the example script</strong>
-        <pre><code>cp FetchGate/host_py/example.py ~/bin/my_scraper.py
+        <strong>Copy the example script and the library it uses</strong>
+        <pre><code>git clone https://github.com/simddev/FetchGate
+mkdir -p ~/bin
+cp FetchGate/host_py/example.py ~/bin/my_scraper.py
+cp FetchGate/host_py/fetchgate.py ~/bin/
 chmod +x ~/bin/my_scraper.py</code></pre>
       </div>
     </div>
@@ -325,8 +328,6 @@ chmod +x ~/bin/my_scraper.py</code></pre>
         <strong>Edit your script</strong>
         <p>Keep the imports and <code>FetchGate()</code> constructor. Everything after is your code:</p>
         <pre><code>#!/usr/bin/env python3
-import sys, os
-sys.path.insert(0, "/absolute/path/to/FetchGate/host_py")
 from fetchgate import FetchGate, FetchGateError
 
 fg = FetchGate()
@@ -338,7 +339,7 @@ print(resp["status"], resp["body"])
 # JS mode - run arbitrary JavaScript in the tab
 resp = fg.fetch({"js": "return document.title"})
 print(resp["result"])</code></pre>
-        <div class="note"><strong>stdout is redirected.</strong> After <code>FetchGate()</code> is constructed, <code>sys.stdout</code> is redirected to <code>sys.stderr</code> to prevent accidental <code>print()</code> calls from corrupting the NM stream. Use <code>sys.__stdout__</code> to write output you want to capture from outside the browser.</div>
+        <div class="note"><strong>Do not write to the real stdout.</strong> It is the script's connection to Firefox. <code>FetchGate()</code> therefore redirects <code>print()</code> to stderr, which Firefox shows in the Browser Console (Ctrl+Shift+J). Writing to <code>sys.__stdout__</code> breaks the connection. Save your results to a file.</div>
       </div>
     </div>
     <div class="step">
@@ -346,7 +347,7 @@ print(resp["result"])</code></pre>
       <div class="step-body">
         <strong>Register the native host</strong>
         <pre><code>mkdir -p ~/.mozilla/native-messaging-hosts
-cp fetchgate_py.json ~/.mozilla/native-messaging-hosts/fetchgate.json</code></pre>
+cp FetchGate/fetchgate_py.json ~/.mozilla/native-messaging-hosts/fetchgate.json</code></pre>
         <p>Set <code>path</code> to your script:</p>
         <pre><code>"path": "/home/you/bin/my_scraper.py"</code></pre>
         <p>The script must be executable (<code>chmod +x</code>) and must have a shebang line (<code>#!/usr/bin/env python3</code>) - Firefox uses the shebang to launch it.</p>
@@ -356,7 +357,7 @@ cp fetchgate_py.json ~/.mozilla/native-messaging-hosts/fetchgate.json</code></pr
       <div class="step-num">4</div>
       <div class="step-body">
         <strong>Run it</strong>
-        <p>Navigate to the target website, then arm the tab (click the toolbar button). Firefox launches your script immediately. The badge turns <strong>ERR</strong> when your script finishes - that is expected (the NM connection closed because the script exited). Click the toolbar button again to re-arm and re-run.</p>
+        <p>Navigate to the target website, then arm the tab (click the toolbar button, then <strong>Arm this tab</strong>). Firefox launches your script immediately. The badge turns <strong>ERR</strong> when your script finishes - that is expected (the NM connection closed because the script exited). To run it again, open the popup and click <strong>Reconnect</strong>.</p>
       </div>
     </div>
   </div>
@@ -365,35 +366,43 @@ cp fetchgate_py.json ~/.mozilla/native-messaging-hosts/fetchgate.json</code></pr
   <p>Any process that speaks Firefox Native Messaging can work with this extension. The wire format:</p>
   <ul>
     <li>4-byte little-endian unsigned length header + UTF-8 JSON payload</li>
-    <li>Firefox enforces a hard 1 MB per-message cap</li>
+    <li>Firefox accepts at most 1 MB per message from your host; the extension limits its replies to about the same size</li>
   </ul>
-  <p>The extension sends a request envelope and expects a matching reply:</p>
-  <pre><code>// Request from the extension to your host
+  <p>Your host sends a request envelope, and the extension answers it:</p>
+  <pre><code>// Request from your host to the extension
 {"__fg_id": 1, "req": "{\"method\":\"GET\",\"url\":\"/api/data\"}"}
 
-// Fetch mode reply - echo __fg_id, spread response fields
+// Reply from the extension - fetch mode
 {"__fg_id": 1, "status": 200, "statusText": "OK", "headers": {...}, "body": "..."}
 
-// JS mode reply
+// Reply - JS mode
 {"__fg_id": 1, "result": "..."}
 
-// Error
+// Reply - error
 {"__fg_id": 1, "error": "description"}</code></pre>
-  <p><code>req</code> is the caller's JSON serialized as a string so the extension can delegate JSON validation to <code>JSON.parse()</code>. Echo <code>__fg_id</code> in every reply so the extension can match each response to its originating request.</p>
+  <p><code>req</code> is the request as a JSON string inside the JSON, as shown. Use a new <code>__fg_id</code> for every request: the extension copies it into the reply, so that your host can tell which request a reply belongs to.</p>
 
   <h2 id="troubleshooting">Troubleshooting</h2>
 
-  <h3>Badge shows ERR immediately after arming</h3>
-  <p>The native host failed to start. Check:</p>
+  <h3>A notification says "Host Not Found"</h3>
+  <p>Firefox could not start the host. Check that:</p>
   <ul>
     <li><code>~/.mozilla/native-messaging-hosts/fetchgate.json</code> exists</li>
-    <li>The <code>path</code> in that file is an absolute path to an executable file</li>
-    <li>The executable has <code>chmod +x</code> and (for Python scripts) a <code>#!/usr/bin/env python3</code> shebang</li>
-    <li>You reloaded the extension after editing the manifest (go to <code>about:debugging</code> → This Firefox → FetchGate → Reload)</li>
+    <li>The <code>path</code> in that file is an absolute path to an existing file</li>
+    <li>That file is executable (<code>chmod +x</code>)</li>
   </ul>
-  <p>Open the background console for detailed errors: <code>about:debugging</code> → <strong>This Firefox</strong> → FetchGate → <strong>Inspect</strong> → Console.</p>
 
-  <h3>Switching between hosts</h3>
+  <h3>A notification says "Host Quit", or the badge shows ERR right after arming</h3>
+  <p>Firefox started the host, but it ended at once. Check that:</p>
+  <ul>
+    <li>No tab is armed in another browser - only one host can have the port</li>
+    <li>Java host: <code>out/</code> contains the compiled classes, and the path in <code>fetchgate.sh</code> is correct</li>
+    <li>Python hosts: <code>fetchgate.py</code> is in the same folder as the script, and the script starts with <code>#!/usr/bin/env python3</code></li>
+  </ul>
+  <p>The Browser Console (Ctrl+Shift+J) shows what the host printed before it ended.</p>
+
+  <h3 id="switching">Switching between hosts</h3>
+  <p>In the <code>FetchGate</code> folder:</p>
   <pre><code># Switch to Java host
 cp fetchgate.json ~/.mozilla/native-messaging-hosts/fetchgate.json
 # edit "path" to point to fetchgate.sh
@@ -405,7 +414,7 @@ cp fetchgate_tcp_py.json ~/.mozilla/native-messaging-hosts/fetchgate.json
 # Switch to Python embedded host
 cp fetchgate_py.json ~/.mozilla/native-messaging-hosts/fetchgate.json
 # edit "path" to point to your script</code></pre>
-  <p>After switching, reload the extension in <code>about:debugging</code>.</p>
+  <p>Then disarm the tab and arm it again. The extension does not have to be reloaded.</p>
 
   <p style="margin-top: 32px;">
     <a class="github-link" href="https://github.com/simddev/FetchGate" target="_blank" rel="noopener noreferrer">↗ Full documentation on GitHub</a>
