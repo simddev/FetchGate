@@ -24,7 +24,7 @@ Content Script (content_script.js)
     ↑ returns result to background → native host → caller
 ```
 
-The Java host is a TCP server on `localhost:9919`. Firefox launches it when a tab is armed. It runs until that tab is disarmed by the user or closed, or Firefox exits; switching to another tab keeps it running. Callers connect over TCP; one connection can send multiple requests.
+The Java host is a TCP server on `localhost:9919`. Firefox launches it when a tab is armed. It runs until that tab is disarmed by the user or closed, or Firefox exits; switching to another tab keeps it running. Callers connect over TCP; one connection can send multiple requests. Every caller has a thread of its own, but only one request at a time goes to Firefox; the others wait for their turn.
 
 Can also be run via Docker (no JDK required) - see `Dockerfile` and INSTALL.md.
 
@@ -62,13 +62,13 @@ Same TCP interface as the Java host, except that it closes the connection after 
 
 ## IPC
 
-Firefox Native Messaging - 4-byte little-endian length header + UTF-8 JSON payload over stdin/stdout. Firefox accepts at most 1 MB per message from the host. FetchGate limits replies in the other direction to the same size.
+Firefox Native Messaging - 4-byte little-endian length header + UTF-8 JSON payload over stdin/stdout. Firefox accepts at most 1 MB per message from the host. In the other direction it would take up to 4 GB, but it gets slow: 7 s for 32 MB, 20 s for 50 MB. FetchGate limits replies to 32 MB.
 
 **Request envelope** (host → extension):
 ```json
-{"__fg_id": 1, "req": "{\"method\":\"GET\",\"url\":\"/\"}"}
+{"__fg_id": 1, "max_reply": 33554432, "req": "{\"method\":\"GET\",\"url\":\"/\"}"}
 ```
-`__fg_id` is a per-request correlation ID. `req` is the caller's JSON serialised as a string so `background.js` can delegate structural validation to `JSON.parse()`. `background.js` echoes `__fg_id` in every reply so the host can match responses and discard stale ones. Both modes use the same envelope.
+`__fg_id` is a per-request correlation ID, and always the first field: the Java host recognises its reply by the first characters. `max_reply` is the size of the largest reply the host can take, in bytes. The extension updates itself, a host does not, so it must not send more than 1 MB to a host that does not mention `max_reply`: hosts up to version 0.3.7 drop the connection at that. `req` is the caller's JSON serialised as a string so `background.js` can delegate structural validation to `JSON.parse()`. `background.js` echoes `__fg_id` in every reply so the host can match responses and discard stale ones. Both modes use the same envelope.
 
 **Design constraint**: Keep the extension code minimal and dumb. Do not put validation or complex logic in JavaScript. Offload all of that to the native host.
 
@@ -106,15 +106,19 @@ The toolbar popup and keyboard shortcut system have several non-obvious implemen
 
 popup.js finds its tab with `browser.tabs.query({ active: true, currentWindow: true })`. The question has to be asked there and not in background.js: for the popup, `currentWindow` is the window it was opened in, while the background page belongs to no window. Up to 0.3.6 the background page answered with the tab that was activated last. With two windows open that could be a tab in the other one, and the popup armed it.
 
-### Accessing background state from the popup
+### How the popup talks to the background page
 
-`browser.runtime.getBackgroundPage()` returns the background page's `window` object. Variables declared with `let` or `const` in background.js are **not** properties of `window` - they are module-level bindings invisible to the popup. Only `function` declarations (which are hoisted onto `window`) and `var` variables are accessible via `bg.functionName`.
+By message: `browser.runtime.sendMessage({ call: 'getState', args: [] })`. Up to 0.3.7 it called the functions of the background page directly, through `browser.runtime.getBackgroundPage()`. In a private window that returns `null`, and the popup stayed empty.
 
-This is why `getState()` and `armByUser()` in background.js are declared as `function`, not as arrow functions assigned to `const`. The popup reads armed state as `bg.getState()` - one call returns a plain object snapshot rather than exposing mutable variables directly.
+`background.js` answers only the calls listed in `POPUP_CALLS`, and only if `sender.url` is the popup. Content scripts can send messages as well, and they run code for callers.
+
+### Keeping callers away from the extension
+
+The code of JS mode runs in the content script, which has `browser.storage` and `browser.runtime` like every part of an extension. With `browser.storage` a caller could change the auto-arm address and so get a tab on another site armed. `content_script.js` therefore deletes `browser` and `chrome` as soon as its listener is in place. Nothing that is added to it may need them later.
 
 ### Live polling
 
-The popup renders its state immediately on open, then calls `setInterval(renderStatus, 750)`. This makes it reflect arm/disarm triggered by keyboard shortcut while the popup is open - without any message-passing infrastructure. Button handlers are attached via `actionBtn.onclick = handler` (assignment, not `addEventListener`), so each 750 ms poll replaces the previous handler instead of stacking duplicates.
+The popup renders its state immediately on open, then calls `setInterval(renderStatus, 750)`. This makes it reflect arm/disarm triggered by keyboard shortcut while the popup is open. If nothing has changed since the last time, it leaves the page alone, so that the keyboard focus and a tooltip stay where they are. Button handlers are attached via `actionBtn.onclick = handler` (assignment, not `addEventListener`), so a new state replaces the previous handler instead of adding another one.
 
 ### Shortcut verification state machine
 
@@ -131,19 +135,33 @@ This catches the gap between "API accepted it" and "the key actually works."
 
 ```js
 const attempt = ++armAttempt;
-const site = await inject(tabId, attempt);
+const site = await inject(tabId, () => attempt === armAttempt, true);
 if (attempt !== armAttempt) return; // disarmed meanwhile; the state is not ours any more
 ```
 
-`onUpdated` does the same when it re-injects the script after a navigation.
+`onNewPage()` does the same when it puts the script into the next page. There a second counter, `newPages`, makes sure that what was found out about one page is not applied to the one after it.
 
 ### Did the content script really run?
 
 `executeScript` succeeding does not prove it. On some pages (`about:support`, `about:addons`), and in Firefox also when a page is replaced while it is still loading, it resolves to `[null]` although nothing ran. So `inject()` only believes the content script's own return value: the origin of the page. A refusal is final only once the tab has finished loading; until then `inject()` tries again.
 
+A tab can also have no page at all: the browser has unloaded it, or has not loaded it yet after a restart, or it has crashed. A crashed tab keeps its address and only pretends to run the script. `inject()` tells these cases apart by its result (`null`: the page does not allow it, `undefined`: there is no page) and reloads such a tab once, if it is asked to. Arming and requests ask for that. `onNewPage()` does not, or a page that crashes on loading would be reloaded over and over.
+
+### Each request is sent only once
+
+The script goes away with every page, so it may be missing when a request arrives. `runInArmedTab()` therefore calls `inject()` before every request. Usually that only confirms that the script is there, which takes about 1 ms; otherwise it puts it back. After 20 seconds it gives up. That is less than the 30 of the hosts: a request must not run when its caller has long been told that it failed.
+
+The request itself is sent only once, because running it twice could do damage. The error "Receiving end does not exist" does not prove that nobody has received it: the browser reports the same if the page crashes while it is working on the request.
+
 ### Restoring the armed tab
 
-The armed tab is saved as an ID plus its site (origin), and restored only if the tab with that ID is on that site. The ID alone is not safe: each browser session counts tab IDs from 1 again, so after a crash the saved ID can belong to any other tab, which callers would then get access to.
+The armed tab is saved as an ID, its site (origin) and its address. The ID alone is not safe: each browser session counts tab IDs from 1 again, so after a restart the saved ID can belong to any other tab, which callers would then get access to. So only tabs on the saved site count, and of these rather the ones on the saved page. That is why the address is saved again for every page the armed tab goes to. The ID only decides between tabs on the same page. If it is still not clear which tab it was, none is armed and the user is asked.
+
+If the tab is found but its page cannot be used, it stays armed, as it would without the restart (`wasArmed` in `arm()`). Perhaps there is just no network yet.
+
+When a window is closed, `tabs.onRemoved` cannot tell whether the whole browser is quitting. The port is closed at once in any case, but the saved tab is forgotten only if the browser still has a window after 3 seconds. Otherwise a normal quit would lose the armed tab, which a crash does not.
+
+For a tab in a private window only the ID is saved: nothing about private pages may be written to the disk.
 
 ### Requests on a page that goes away
 
@@ -168,13 +186,16 @@ A page that is left stops running its scripts, so its requests would never be an
 
 ## Key Behaviours
 
-- User arms a tab via the toolbar popup (**Arm this tab** button) or keyboard shortcut (default **Ctrl+Alt+B**, configurable) - badge shows ON (green) or ERR (red)
+- User arms a tab via the toolbar popup (**Arm this tab** button) or keyboard shortcut (default **Ctrl+Alt+B**, configurable) 
+- The badge shows ON (green) only if requests can work: the host has proved that it runs, and the page lets the content script in. Otherwise it shows … (grey) while the host starts, or ERR (red)
+- If the armed tab goes to a page that does not allow scripts (PDF, error page), it stays armed and works again after it. Only the browser's own pages and local files disarm it
 - Desktop notifications fire on arm, disarm, and native host disconnect
 - Only one tab can be armed at a time; arming a second tab disarms the first
 - Auto-arm: if a site is set in the popup, a tab that finishes loading on it is armed, unless another tab is armed or the user has just disarmed this one
-- Request timeout: 30 seconds (Java host and Python TCP host; the Python library has none unless `fetch()` is given `timeout=`)
+- Request timeout: 30 seconds (Java host and Python TCP host, can be changed with `FETCHGATE_TIMEOUT`; the Python library has none unless `fetch()` is given `timeout=`)
 - A tab being "armed" is the single source of truth held by the background script
-- Full serialized reply capped at 1 MB (UTF-8 bytes) - measured as JSON.stringify of the entire reply object
+- Full serialized reply capped at 32 MB (UTF-8 bytes), or 1 MB for old hosts - measured as JSON.stringify of the entire reply object
+- Text is decoded as UTF-8, or as declared in `Content-Type` if it is not valid UTF-8
 
 ## Build & Run
 
@@ -184,15 +205,15 @@ javac -d out src/*.java
 # Java: run via Docker (no JDK required)
 docker build -t fetchgate .
 
-# Java: run tests (66 tests, no external dependencies)
+# Java: run tests (73 tests, no external dependencies)
 javac -d out src/*.java tests/*.java
 java  -cp out TestRunner
 
 # Python: run tests (no external dependencies)
-python3 host_py/test_fetchgate.py          # 37 tests - NM library, example
-python3 host_py/test_fetchgate_tcp_host.py # 26 tests - Python TCP host
+python3 host_py/test_fetchgate.py          # 38 tests - NM library, example
+python3 host_py/test_fetchgate_tcp_host.py # 31 tests - Python TCP host
 
-# Extension: run tests (29 tests, Node 18+, no external dependencies)
+# Extension: run tests (57 tests, Node 18+, no external dependencies)
 node --test tests/extension.test.mjs
 ```
 

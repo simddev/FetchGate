@@ -366,11 +366,11 @@ cp FetchGate/fetchgate_py.json ~/.mozilla/native-messaging-hosts/fetchgate.json<
   <p>Any process that speaks Firefox Native Messaging can work with this extension. The wire format:</p>
   <ul>
     <li>4-byte little-endian unsigned length header + UTF-8 JSON payload</li>
-    <li>Firefox accepts at most 1 MB per message from your host; the extension limits its replies to about the same size</li>
+    <li>Firefox accepts at most 1 MB per message from your host. Replies from the extension can be up to 32 MB, see <code>max_reply</code> below</li>
   </ul>
   <p>Your host sends a request envelope, and the extension answers it:</p>
   <pre><code>// Request from your host to the extension
-{"__fg_id": 1, "req": "{\"method\":\"GET\",\"url\":\"/api/data\"}"}
+{"__fg_id": 1, "max_reply": 33554432, "req": "{\"method\":\"GET\",\"url\":\"/api/data\"}"}
 
 // Reply from the extension - fetch mode
 {"__fg_id": 1, "status": 200, "statusText": "OK", "headers": {...}, "body": "..."}
@@ -381,6 +381,8 @@ cp FetchGate/fetchgate_py.json ~/.mozilla/native-messaging-hosts/fetchgate.json<
 // Reply - error
 {"__fg_id": 1, "error": "description"}</code></pre>
   <p><code>req</code> is the request as a JSON string inside the JSON, as shown. Use a new <code>__fg_id</code> for every request: the extension copies it into the reply, so that your host can tell which request a reply belongs to.</p>
+  <p><code>max_reply</code> is the size of the largest reply your host can take, in bytes. The most you can ask for is 32 MB, as shown. If you leave it out, the limit is 1 MB.</p>
+  <p>Wait at least 30 seconds for a reply. If the page in the armed tab is still loading, the extension itself waits up to 20 seconds for it.</p>
 
   <h2 id="troubleshooting">Troubleshooting</h2>
 
@@ -400,6 +402,12 @@ cp FetchGate/fetchgate_py.json ~/.mozilla/native-messaging-hosts/fetchgate.json<
     <li>Python hosts: <code>fetchgate.py</code> is in the same folder as the script, and the script starts with <code>#!/usr/bin/env python3</code></li>
   </ul>
   <p>The Browser Console (Ctrl+Shift+J) shows what the host printed before it ended.</p>
+
+  <h3>The badge shows ERR, but the host is running</h3>
+  <p>Open the popup. If it says "FetchGate cannot work on this page", the armed tab shows a page where the browser does not let extensions work, such as a PDF, or an error page because the site is down. FetchGate works again as soon as the tab leaves that page.</p>
+
+  <h3>The connection to port 9919 is refused</h3>
+  <p>The port is only open while a tab is armed: the badge on that tab has to show <strong>ON</strong>. The embedded Python host has no port.</p>
 
   <h3 id="switching">Switching between hosts</h3>
   <p>In the <code>FetchGate</code> folder:</p>

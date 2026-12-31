@@ -18,7 +18,7 @@ programmable endpoint for your code.
 Two modes are supported:
 
 **Fetch mode** - your code sends a request spec; the extension executes the
-corresponding `fetch()` inside the active tab and returns the full HTTP response:
+corresponding `fetch()` inside the armed tab and returns the full HTTP response:
 status code, headers, and body. Because the request runs inside the tab's
 JavaScript context, it inherits all session state automatically. No credentials
 need to be extracted or replayed.
@@ -78,7 +78,8 @@ Firefox launches the Java host automatically when you arm a tab. It runs as a
 server on `localhost:9919` until you disarm or close that tab, or quit Firefox;
 switching to another tab keeps it running. You connect to it from any language
 over plain TCP. A single TCP connection supports multiple sequential requests -
-connect, send as many requests as you need, then disconnect.
+connect, send as many requests as you need, then disconnect. Several callers can
+be connected at once; their requests run one after the other.
 
 ### Python TCP host
 
@@ -105,8 +106,8 @@ content_script.js
 Python replacement for the Java host. Firefox launches `fetchgate_tcp_host.py`
 when you arm a tab; it binds `localhost:9919` and proxies between TCP clients and
 the browser. Callers that open a new connection for every request work with both
-hosts. Multiple concurrent TCP connections are accepted and handled in threads;
-NM access is serialised internally.
+hosts. Here too, several callers can be connected at once, and their requests run
+one after the other.
 
 ### Python embedded host
 
@@ -135,16 +136,17 @@ the trigger that runs the script - there is no separate server to start.
 its [Native Messaging][nm] protocol - each message is a 4-byte little-endian
 unsigned integer (payload length in bytes) followed by a UTF-8 JSON payload,
 sent over the process's stdin/stdout. Firefox accepts messages of up to 1 MB from
-the host. FetchGate limits replies in the other direction to the same size.
+the host, which limits the size of a request. Replies can be up to 32 MB.
 
 **Request envelope:** every request the host sends to Firefox is wrapped in a
 controlled outer object:
 
 ```json
-{"__fg_id": 1, "req": "{\"method\":\"GET\",\"url\":\"/\"}"}
+{"__fg_id": 1, "max_reply": 33554432, "req": "{\"method\":\"GET\",\"url\":\"/\"}"}
 ```
 
-`__fg_id` is a per-request integer used for reply correlation. `req` is the
+`__fg_id` is a per-request integer used for reply correlation. `max_reply` is the
+size of the largest reply the host can take, in bytes. `req` is the
 caller's JSON serialised as a string - `background.js` calls
 `JSON.parse(msg.req)` to validate and unpack it. This keeps JSON structure
 validation inside the JavaScript engine and ensures `__fg_id` appears only in
@@ -153,6 +155,9 @@ echoes `__fg_id` in every reply; the host matches by ID and discards stale
 replies left over from timed-out requests. Both fetch mode and JS mode use this
 same envelope - only the contents of `req` differ (`{"url":...}` vs `{"js":...}`).
 
+A host that leaves out `max_reply` gets replies of up to 1 MB, because the hosts up
+to version 0.3.7 drop the connection at anything bigger.
+
 **Extension permissions:**
 - `nativeMessaging` - required to call `browser.runtime.connectNative()`.
 - `activeTab` - grants script-injection rights on the tab the user just
@@ -160,19 +165,15 @@ same envelope - only the contents of `req` differ (`{"url":...}` vs `{"js":...}`
 - `<all_urls>` - required for re-injection when the armed tab navigates. The
   `tabs.onUpdated` listener calls `browser.tabs.executeScript` outside a user
   gesture, so `activeTab` no longer applies; a host permission is needed.
-  Without it, navigation would silently leave the tab without a content script
-  while the badge still shows ON.
-- `tabs` - grants access to tab lifecycle events (`onUpdated`, `onRemoved`)
-  and ensures `changeInfo.status` is populated in `onUpdated` callbacks, which
-  FetchGate uses to detect when a navigation has completed and re-inject the
-  content script.
+  Without it, the tab would stop answering as soon as it goes to another page.
+- `tabs` - lets FetchGate see the addresses of tabs. It needs them to arm a tab by
+  its site (auto-arm) and to find the armed tab again after a restart.
 - `notifications` - sends desktop notifications when a tab is armed or
   disarmed, and when the native host process disconnects unexpectedly.
-- `storage` - persists the armed tab's ID and site in `browser.storage.local`, so
-  that reloading or updating the extension does not lose the armed tab. After a
-  browser crash the tab is armed again only if it is still on that site: a new
-  browser session gives out the same tab IDs again, so the saved one may belong
-  to a different tab by then. If so, a notification asks you to arm it again.
+- `storage` - keeps the auto-arm setting and which tab is armed (its ID, site and
+  address), so that neither an update of the extension nor a restart of the browser
+  loses the armed tab, see [After a restart](#after-a-restart). The site and address
+  of a tab in a private window are not saved.
 
 **Design constraint:** the extension is intentionally minimal. Its only job is
 to execute what the native host asks - a `fetch()` call or a JavaScript snippet
@@ -206,7 +207,8 @@ Response:
 { "status": 200, "statusText": "OK", "headers": {"content-type": "application/json"}, "body": "..." }
 ```
 
-`body` is always a string - parse it according to `content-type`.
+`body` is always a string - parse it according to `content-type`. For binary files
+see [Known limitations](#known-limitations).
 
 ### JS mode
 
@@ -232,15 +234,40 @@ Response:
 
 **Isolated world:** the code runs in the content script's sandbox. It has full
 access to the DOM and `fetch()` (inheriting the tab's cookies and session state),
-but cannot read JavaScript variables set by the page's own scripts
-(e.g. `window.angular`, `window.__PRELOADED_STATE__`).
+but does not see the JavaScript variables of the page's own scripts directly. Go
+through `window.wrappedJSObject` to reach them:
 
-Errors are returned as `{ "error": "..." }` in both modes rather than thrown.
+```json
+{ "js": "return window.wrappedJSObject.__PRELOADED_STATE__;" }
+```
+
+### Errors
+
+Errors are returned as `{ "error": "..." }` in both modes rather than thrown. Some
+come from the browser or from your own code. These come from FetchGate:
+
+| Error | What happened | Did the request run? |
+|---|---|---|
+| `invalid request ...`, `Malformed request ...`, `missing 'url'` | The request is not a complete JSON object, or it has neither `js` nor `url` | No |
+| `Request too large (exceeds 1 MB)` | Only replies may be bigger than 1 MB | No |
+| `no tab is armed` | The armed tab went to one of the browser's own pages, which disarms it | No |
+| `the tab was disarmed before the request could run` | You disarmed or closed it, or armed another one, while the request was waiting for the page | No |
+| `the page in the armed tab is still loading or busy` | It was not ready after 20 seconds | No |
+| `the browser does not let extensions work on the page in the armed tab` | See [Pages that cannot be armed](#pages-that-cannot-be-armed) | No |
+| `the page in the armed tab has crashed` | Loading it again did not help | No |
+| `the tab navigated away before the request finished` | The page was left or reloaded, or it crashed | Perhaps |
+| `timeout: no response from extension ...` | No answer within 30 seconds | Perhaps, and it may still be running |
+| `no response from content script` | The page went away without an answer | Perhaps |
+| `result could not be serialized: ...` | The code returned something that has no JSON form, such as a function | Yes |
+| `response too large (...)` | The reply is over 32 MB, or over 1 MB with a host from version 0.3.7 or older | Yes |
+
+If you disarm the tab or quit the browser while a request is running, the host
+answers with an error about the lost connection. That request may have run as well.
 
 ## Requirements
 
 - GNU/Linux
-- Firefox, Firefox Developer Edition, Firefox Nightly, or LibreWolf
+- Firefox (including ESR), Firefox Developer Edition, Firefox Nightly, or LibreWolf
 - **Java host:** JDK 21+, **or Docker** (no JDK needed - the image compiles and runs the host)
 - **Python TCP host:** Python 3.6+
 - **Python embedded host:** Python 3.6+
@@ -251,12 +278,12 @@ Full step-by-step instructions for all hosts are in **[INSTALL.md](INSTALL.md)**
 
 ### Step 1 - Install the extension
 
-Download **[fetchgate-0.3.7.xpi](https://github.com/simddev/FetchGate/releases/latest)** from the Releases page, then install it in Firefox or LibreWolf using either method:
+Download **[fetchgate-0.3.8.xpi](https://github.com/simddev/FetchGate/releases/latest)** from the Releases page, then install it in Firefox or LibreWolf using either method:
 
 - **Drag and drop:** drag the `.xpi` file into any browser window and click **Add** when prompted.
 - **From the Add-ons Manager:** open `about:addons`, click the gear icon ⚙ → **Install Add-on From File**, and select the `.xpi`.
 
-Then pin the FetchGate icon to the toolbar via the extensions (puzzle-piece) menu. The extension persists across browser restarts - no re-loading needed.
+The FetchGate icon then appears in the toolbar. The extension persists across browser restarts - no re-loading needed.
 
 > The extension is also available on [Firefox Add-ons (AMO)](https://addons.mozilla.org/en-US/firefox/addon/fetchgate/) - search for **FetchGate** or install directly from the listing. Installing from AMO gives automatic updates.
 
@@ -304,7 +331,9 @@ offers a single context-appropriate action:
 |---|---|---|---|
 | Disarmed | *(none)* | No tab is armed | **Arm this tab** |
 | Arming - page still loading | *(none)* | Domain · Waiting for the page to load. | **Cancel** |
+| Armed - host starting | **…** (grey) | Domain · Host: starting… | **Disarm** |
 | Armed - this tab | **ON** (green) | Domain · Host: connected | **Disarm** |
+| Armed - on a page FetchGate cannot use | **ERR** (red) | Domain · FetchGate cannot work on this page. | **Disarm** |
 | Host disconnected | **ERR** (red) | Domain · Host: not running | **Reconnect** |
 | Armed - other tab | **ON** or **ERR** | Other domain | **Arm this tab instead** |
 
@@ -312,10 +341,19 @@ The popup refreshes every 750 ms while it is open, so it always reflects the
 latest state even if the tab was armed or disarmed via keyboard shortcut while
 the popup was visible.
 
-Some pages cannot be armed, because the browser does not let extensions work on
-them: its own pages (`about:...`), PDFs, raw JSON, error pages and, in Firefox,
-some Mozilla sites such as addons.mozilla.org. FetchGate tells you when you pick
-one, and the tab that was armed before stays armed.
+To use FetchGate in private windows, open `about:addons`, click **FetchGate** and
+set **Run in Private Windows** to **Allow**.
+
+### Pages that cannot be armed
+
+The browser does not let extensions work on some pages: its own pages
+(`about:...`), error pages, PDFs, raw JSON, audio, video, local files and, in
+Firefox, some Mozilla sites such as addons.mozilla.org. FetchGate tells you when
+you pick one, and the tab that was armed before stays armed.
+
+If the armed tab itself goes to such a page, the badge shows **ERR** and requests
+fail until the tab leaves the page again. You do not have to arm it again. Only the
+browser's own pages and local files disarm the tab.
 
 ### Keyboard shortcut
 
@@ -334,18 +372,39 @@ and this step catches those conflicts.
 
 ### Auto-arm
 
-FetchGate can arm a tab by itself. Open the popup, click **Set** next to
-**Auto-arm this URL** and enter the address of a site. From then on, a tab that
-loads this site is armed automatically, as long as no other tab is armed. This
-also works for a tab that is restored when the browser starts.
+FetchGate can arm a tab by itself. Open the popup on the site you want, click
+**Set** next to **Auto-arm this URL** and confirm the suggested address with **✓**,
+or enter a different one. From then on, a tab that loads this site is armed
+automatically, as long as no other tab is armed. This also works for a tab that is
+restored when the browser starts.
 
 - Only the site counts, not the page: `https://example.com/start` stands for all of
   `https://example.com` and `https://www.example.com`. Any other subdomain, `http`
   instead of `https`, and a different port count as a different site.
-- A tab you have disarmed yourself stays disarmed until it leaves the site or you
-  arm a tab again.
+- A tab you have disarmed yourself stays disarmed until it leaves the site, you arm a
+  tab again, or you restart the browser.
 - Click **on** / **off** to pause it, or **✎** to change the address. To remove it,
   click **✎**, empty the field and confirm with **✓**.
+
+### After a restart
+
+If a tab is armed when you quit the browser, or when it crashes, the same tab is
+armed again at the next start. For this, the browser has to open its old tabs by
+itself: **Settings → Home and startup → Open previous windows and tabs** (under
+**General** in older versions). You do not have to click on the tab first: FetchGate
+has its page loaded in the background. If you do not want this, disarm the tab before
+you quit.
+
+FetchGate looks for a tab on the same site and, if there are several, on the same
+page. If it cannot tell which one it was, it arms none of them, and a notification
+asks you to do it. The same goes for a tab in a private window, because FetchGate
+does not save where such a tab is.
+
+If the page cannot be loaded, for example because there is no network yet, the tab
+stays armed and the badge shows **ERR**. Reload the page once the network is there.
+
+An update of the extension does not disturb the armed tab: its page is not reloaded,
+and the host is started again within about a second.
 
 ## Usage
 
@@ -366,9 +425,24 @@ echo '{"method":"GET","url":"/robots.txt"}' | timeout 3 nc localhost 9919
 connection open for persistent callers, so without it `nc` hangs after
 receiving the response. The **Python TCP host** closes the connection after
 each response, so `nc` exits cleanly without `timeout 3` (though using it is
-harmless). `/robots.txt` is a safe test endpoint - it is always small. Avoid
-`"url":"/"`: many homepages exceed FetchGate's 1 MB limit and will return an
-error even on a healthy setup.
+harmless). `/robots.txt` is a good first test, because the answer is short.
+
+The same from a Python program. It works with both hosts:
+
+```python
+import json
+import socket
+
+def fetchgate(request):
+    # The host gives up after 30 seconds, so wait a little longer than that.
+    with socket.create_connection(("127.0.0.1", 9919), timeout=40) as s:
+        s.sendall(json.dumps(request).encode() + b"\n")
+        with s.makefile("rb") as replies:
+            return json.loads(replies.readline())
+
+print(fetchgate({"url": "/robots.txt"}))
+print(fetchgate({"js": "return document.title"}))
+```
 
 ### Python embedded host
 
@@ -409,7 +483,7 @@ To run the script again, open the popup and click **Reconnect**, or press **Ctrl
 # Compile Java source
 javac -d out src/*.java
 
-# Run the test suite (66 tests, no external dependencies)
+# Run the test suite (73 tests, no external dependencies)
 javac -d out src/*.java tests/*.java
 java  -cp out TestRunner
 ```
@@ -417,10 +491,10 @@ java  -cp out TestRunner
 **Python hosts:**
 
 ```bash
-# NM library and example (37 tests, no external dependencies)
+# NM library and example (38 tests, no external dependencies)
 python3 host_py/test_fetchgate.py
 
-# Python TCP host (26 tests, no external dependencies)
+# Python TCP host (31 tests, no external dependencies)
 python3 host_py/test_fetchgate_tcp_host.py
 ```
 
@@ -429,7 +503,7 @@ The Python hosts require no compilation. Python 3.6+ is the only requirement.
 **Extension:**
 
 ```bash
-# 29 tests, no external dependencies; only the tests need Node (18+)
+# 57 tests, no external dependencies; only the tests need Node (18+)
 node --test tests/extension.test.mjs
 ```
 
@@ -446,9 +520,16 @@ anything through it: both hosts close the connection as soon as they receive
 something other than a JSON object, and that includes every HTTP request.
 
 The port opens when you arm a tab. It closes when you disarm or close that tab, or
-quit Firefox. Switching to another tab keeps it open. If the armed tab goes to a
-page FetchGate cannot use, the tab is disarmed but the port stays open; requests
-then get an error until you arm a tab again.
+quit the browser. Switching to another tab keeps it open. If the armed tab goes to
+one of the browser's own pages, the tab is disarmed but the port stays open;
+requests then get an error until you arm a tab again.
+
+The port also opens without a click of yours when a tab is armed by auto-arm or
+[after a restart](#after-a-restart).
+
+Code sent in JS mode can do whatever the page itself can do, and read other sites as
+described under [Known limitations](#known-limitations). It cannot control FetchGate:
+it cannot arm another tab or change the settings.
 
 **Python embedded host:** there is no TCP port. Only the Python script
 registered in the native messaging manifest can interact with the extension,
@@ -460,11 +541,9 @@ machine. Do not run a TCP host on shared or multi-user infrastructure.
 
 ## Known limitations
 
-- **Single caller at a time. *(Java host only)*** The host handles one TCP
-  connection at a time. While a request is in flight - or while the current
-  caller has the socket open without sending - no second caller can be served.
-  For personal use this is fine; use short-lived connections (connect, request,
-  read response, disconnect) if multiple callers need to share the service.
+- **One request at a time.** Several callers can be connected at once, but their
+  requests run one after the other. A slow one holds up those behind it, for up to
+  30 seconds.
 
 - **One request per connection. *(Python TCP host only)*** The Python TCP host
   closes the TCP connection after sending each response. Callers must open a
@@ -473,17 +552,16 @@ machine. Do not run a TCP host on shared or multi-user infrastructure.
 
 - **Single-line JSON only.** The TCP protocol is newline-delimited: each
   request must be compact JSON on a single line. Multi-line or pretty-printed
-  JSON is not supported by either host. The Java host additionally requires the
-  request to start with `{` and end with `}` (a JSON object, not an array or
-  scalar). It answers anything else with an error and closes the connection.
-  This is a security measure: a web page can make the browser send an HTTP
-  request to the port, and no part of that may be executed.
+  JSON is not supported by either host. The request has to be a JSON object, not
+  an array or scalar. Both hosts answer anything else with an error and close the
+  connection. This is a security measure: a web page can make the browser send an
+  HTTP request to the port, and no part of that may be executed.
 
 - **30-second request timeout. *(Java host and Python TCP host)*** If the
   extension does not reply within 30 seconds, the host sends
   `{"error":"timeout: ..."}` and closes the connection. The in-tab `fetch()`
-  continues running in the browser; the eventual late reply is discarded by ID
-  matching. The limit of the Python TCP host can be changed, see
+  continues running in the browser, so the request may still have an effect; its
+  late reply is discarded by ID matching. The limit can be changed, see
   [INSTALL.md](INSTALL.md#changing-the-port-or-the-timeout).
 
 - **No request timeout by default. *(Python embedded host only)*** `fetch()` blocks
@@ -491,10 +569,20 @@ machine. Do not run a TCP host on shared or multi-user infrastructure.
   server being queried is slow or unresponsive, the script will block indefinitely.
   Pass `timeout=<seconds>` to get a `FetchGateTimeoutError` instead (not on Windows).
 
-- **Leaving the page ends its requests.** If the armed tab is reloaded or goes to
-  another page while a request is running, the caller gets
-  `{"error":"the tab navigated away before the request finished"}`. The tab stays
-  armed, and the next request runs on the new page.
+- **Leaving the page ends its requests.** If the armed tab is reloaded, goes to
+  another page or crashes while a request is running, the caller gets
+  `{"error":"the tab navigated away before the request finished"}`. FetchGate does not
+  repeat the request, because it may have run already. The tab stays armed, and the
+  next request runs on the new page. If that is not ready yet, the request waits for
+  it, for up to 20 seconds. It does not wait for the pictures.
+
+- **The old page answers until the new one arrives.** After a request that sends the
+  tab somewhere else, such as `{"js":"location.href = '/next'"}`, check
+  `location.href` before you rely on being on the new page.
+
+- **Unloaded and crashed tabs are loaded again.** The browser can unload a tab to save
+  memory, and a tab can crash. The next request then loads the page again first.
+  Whatever the page had only in memory is gone.
 
 - **One armed tab at a time.** The extension tracks a single armed tab. Arming
   a second tab automatically disarms the first. After a disconnect (ERR badge),
@@ -507,11 +595,12 @@ machine. Do not run a TCP host on shared or multi-user infrastructure.
   - it persists across restarts and works in Firefox and LibreWolf without any
   configuration changes.
 
-- **Responses are limited to about 1 MB.** The content script measures the full
-  serialized reply (status + headers + body, in UTF-8 JSON bytes) and returns
-  `{"error":"response too large ..."}` if it exceeds 1 000 000 bytes. API responses
-  are typically well under this limit; full HTML pages of content-heavy sites
-  (e.g. YouTube) often exceed it.
+- **Replies are limited to 32 MB, requests to 1 MB.** The content script measures the
+  full serialized reply (status + headers + body, in UTF-8 JSON bytes) and returns
+  `{"error":"response too large ..."}` if it is bigger. The browser is slow to pass
+  on big replies: 16 MB take about 2 seconds, 32 MB about 7. A host from version
+  0.3.7 or older gets 1 MB at most, so update the host as well, see
+  [INSTALL.md](INSTALL.md#updating).
 
 - **Requests are not limited to the site in the armed tab.** The browser exempts
   extensions from the cross-origin rules (CORS), so a caller can read other sites
@@ -522,22 +611,26 @@ machine. Do not run a TCP host on shared or multi-user infrastructure.
 - **`Set-Cookie` response headers are never returned.** The browser hides them from
   scripts. The cookies themselves are stored as usual.
 
-- **Response body is always decoded as UTF-8 text.** The content script reads
-  the body with `response.text()`, which - per the WHATWG Fetch spec - always
-  decodes using UTF-8, ignoring any charset declared in `Content-Type`. Binary
-  payloads (images, PDFs, ZIPs, protobuf) will be corrupted. Pages encoded in
-  non-UTF-8 charsets (Shift-JIS, Windows-1252, etc.) will also be corrupted,
-  even if `Content-Type` correctly declares the encoding. The practical impact
-  is low: the overwhelming majority of modern sites serve UTF-8.
+- **Binary files need JS mode.** In fetch mode `body` is text, which corrupts images,
+  PDFs, ZIPs and the like. Fetch them in JS mode and return them as Base64. This works
+  for files of up to about 24 MB:
 
-- **Infinite loops in JS mode block the tab entirely.** JavaScript executed via JS mode runs on the browser's main thread inside the tab. If the code contains an infinite loop, the tab's main thread is blocked - subsequent requests to that tab, including fetch-mode requests, also hang until the user navigates away or closes the tab. The Java host and the Python TCP host return a timeout error after 30 seconds, but the loop keeps running; a script using the Python embedded host blocks indefinitely unless it passes a timeout. There is no way for the extension to interrupt running JavaScript.
+  ```json
+  { "js": "const r = await fetch('/invoice.pdf'); return new Uint8Array(await r.arrayBuffer()).toBase64();" }
+  ```
+
+- **Text encodings.** Text is decoded as UTF-8. If it is not valid UTF-8, the encoding
+  declared in the `Content-Type` header is used. One that is only declared inside the
+  page (`<meta charset="...">`) is not recognised.
+
+- **Infinite loops in JS mode block the tab entirely.** JavaScript executed via JS mode runs on the browser's main thread inside the tab. If the code contains an infinite loop, the tab's main thread is blocked until the user navigates away or closes the tab. There is no way for the extension to interrupt running JavaScript. The Java host and the Python TCP host return a timeout error after 30 seconds; a script using the Python embedded host blocks indefinitely unless it passes a timeout. Later requests, including fetch-mode requests, get an error after 20 seconds and are not carried out.
 
 - **Logs may contain sensitive data. *(Java host only)*** The Java host logs
-  every request and response to stderr, truncated at 120 characters. On a
-  multi-user system this output may be visible in terminal history or system
-  journals. Run the host in a dedicated terminal; do not pipe stderr to
-  persistent storage. The Python hosts perform no logging of request or
-  response content.
+  every request and response to stderr, truncated at 120 characters. Firefox
+  shows them in the Browser Console (Ctrl+Shift+J) and does not save them. With
+  Docker, they also go to Docker's own log. If you redirect stderr to a file,
+  keep that file private. The Python hosts do not log the content of requests or
+  responses.
 
 ## Project structure
 
@@ -551,8 +644,8 @@ host_py/                Python native hosts
   fetchgate.py          Native Messaging library; import this in your script
   example.py            Working example script to copy and customise (embedded host)
   fetchgate_tcp_host.py Python TCP host - replacement for the Java host, no JDK needed
-  test_fetchgate.py     Python test suite - NM library, example (37 tests, no external framework)
-  test_fetchgate_tcp_host.py  Python test suite - TCP host (26 tests, no external framework)
+  test_fetchgate.py     Python test suite - NM library, example (38 tests, no external framework)
+  test_fetchgate_tcp_host.py  Python test suite - TCP host (31 tests, no external framework)
 
 extension/              WebExtension - the same for every host
   manifest.json         MV2 manifest; extension ID: fetchgate@localhost
@@ -566,7 +659,7 @@ tests/                  Java and extension test suites (no external framework)
   Assert.java           Assertion helpers
   NativeMessagingTest.java  NM framing protocol tests
   NativeHostTest.java       TCP↔NM bridge and request lifecycle tests
-  extension.test.mjs        Extension tests - arming, restoring, popup, content script (29 tests)
+  extension.test.mjs        Extension tests - arming, restoring, popup, content script (57 tests)
 
 ARCHITECTURE.md         Project architecture, IPC protocol, build commands, design constraints
 Dockerfile              Multi-stage build for the Java host (no JDK required)

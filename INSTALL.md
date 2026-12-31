@@ -4,7 +4,7 @@
 
 The extension is the same regardless of which host you use. Install it first.
 
-Download **[fetchgate-0.3.7.xpi](https://github.com/simddev/FetchGate/releases/latest)**
+Download **[fetchgate-0.3.8.xpi](https://github.com/simddev/FetchGate/releases/latest)**
 from the Releases page, then install it using either method:
 
 - **Drag and drop:** drag the `.xpi` file into any Firefox or LibreWolf window
@@ -12,7 +12,8 @@ from the Releases page, then install it using either method:
 - **From the Add-ons Manager:** open `about:addons`, click the gear icon ⚙ →
   **Install Add-on From File**, and select the `.xpi`.
 
-Pin the FetchGate icon to the toolbar via the extensions (puzzle-piece) menu.
+The FetchGate icon then appears in the toolbar. If it does not, pin it there via the
+extensions (puzzle-piece) menu.
 The extension is Mozilla-signed and persists across browser restarts - no
 `about:config` changes needed, no re-loading after restarts.
 
@@ -163,9 +164,7 @@ echo '{"method":"GET","url":"/robots.txt"}' | timeout 3 nc localhost 9919
 You should get back a single JSON line with `status`, `headers`, and `body`.
 `timeout 3` is needed because the host keeps connections open for persistent
 callers - without it, `nc` hangs waiting for more data after the response.
-`/robots.txt` is a safe first test - it is always small. Avoid using `"url":"/"`
-as the initial test: many homepages exceed FetchGate's 1 MB limit and will
-return an error even on a perfectly healthy setup.
+`/robots.txt` is a good first test, because the answer is short.
 
 ---
 
@@ -249,24 +248,6 @@ echo '{"method":"GET","url":"/robots.txt"}' | nc localhost 9919
 ```
 
 You should get back a single JSON line with `status`, `headers`, and `body`.
-
-### Changing the port or the timeout
-
-The host listens on `9919` because that is the port every caller expects. If
-something else on your machine already owns it, set the environment variable
-`FETCHGATE_TCP_PORT` and point your callers at the same value.
-
-`FETCHGATE_TIMEOUT` is the number of seconds the host waits for the browser to
-answer a request before it returns an error. The default is 30.
-
-The manifest has no place for environment variables. Set them in a small wrapper
-script, make it executable (`chmod +x`) and point `path` at the wrapper:
-
-```bash
-#!/bin/bash
-export FETCHGATE_TCP_PORT=9920
-exec /home/you/fetchgate/fetchgate_tcp_host.py
-```
 
 ---
 
@@ -356,6 +337,61 @@ keyboard shortcut (**Ctrl+Alt+B** by default).
 
 ---
 
+## Changing the port or the timeout
+
+This applies to the Java host and the Python TCP host.
+
+They listen on port `9919`, because that is the port every caller expects. If
+something else on your machine already uses it, set the environment variable
+`FETCHGATE_TCP_PORT` and point your callers at the same value.
+
+`FETCHGATE_TIMEOUT` is the number of seconds the host waits for the browser to
+answer a request before it returns an error. The default is 30.
+
+The manifest has no place for environment variables, so set them in the script that
+starts the host:
+
+- **Java host:** add a line to `fetchgate.sh`, above the one that starts with `exec`:
+
+  ```bash
+  export FETCHGATE_TCP_PORT=9920
+  ```
+
+- **Java host with Docker:** add the setting to the command in `fetchgate.sh`:
+
+  ```bash
+  exec docker run --rm -i --network=host -e FETCHGATE_TCP_PORT=9920 fetchgate
+  ```
+
+- **Python TCP host:** write a small script like this one, make it executable
+  (`chmod +x`) and set `path` in the manifest to it:
+
+  ```bash
+  #!/bin/bash
+  export FETCHGATE_TCP_PORT=9920
+  exec /home/you/fetchgate/fetchgate_tcp_host.py
+  ```
+
+Then disarm the tab and arm it again.
+
+---
+
+## Updating
+
+The extension and the host are two separate parts. The browser takes care of the
+extension if you installed it from Firefox Add-ons, but not of the host:
+
+1. Get the new files, for example with `git pull`.
+2. Java host: compile them again (`javac -d out src/*.java`, or
+   `docker build -t fetchgate .`). Python hosts: if you use copies of the files in
+   another folder, replace them.
+3. Disarm the tab and arm it again. This starts the new host.
+
+An old host works with a new extension and the other way round, but replies are then
+limited to 1 MB.
+
+---
+
 ## Troubleshooting
 
 **A notification says "Host Not Found":**
@@ -373,16 +409,28 @@ Firefox started the host, but it ended at once. Check that:
   `javac -d out src/*.java`), and the path in `fetchgate.sh` is correct
 - Python hosts: `fetchgate.py` is in the same folder as the script, and the script
   starts with `#!/usr/bin/env python3`
+- `FETCHGATE_TCP_PORT` and `FETCHGATE_TIMEOUT` are numbers, if you have set them
 
 The Browser Console (Ctrl+Shift+J) shows what the host printed before it ended.
 A script used as the embedded host can also be started in a terminal, for example
 with `python3 ~/bin/my_scraper.py`. There it waits for a browser that is not there
 (stop it with Ctrl+C), but import and syntax errors show up.
 
-**Nothing comes back from `nc`:**
+**The badge shows ERR, but the host is running:**
 
-Open the extension's console: `about:debugging` → **This Firefox** → find
-FetchGate → click **Inspect** → **Console** tab. After arming a tab you should see:
+Open the popup. If it says "FetchGate cannot work on this page", the armed tab shows a
+page where the browser does not let extensions work, such as a PDF, or an error page
+because the site is down. FetchGate works again as soon as the tab leaves that page.
+
+**The connection to port 9919 is refused, or nothing comes back:**
+
+The port is only open while a tab is armed: the badge on that tab has to show **ON**.
+If your program cannot connect to `localhost` although `nc` can, use `127.0.0.1`: the
+hosts do not listen on IPv6.
+
+If the badge shows **ON** and you still get no answer, open the extension's console:
+`about:debugging` → **This Firefox** → find FetchGate → click **Inspect** →
+**Console** tab. After arming a tab you should see:
 ```
 [FetchGate] Connecting to native host...
 [FetchGate] Tab armed: 42
@@ -390,8 +438,9 @@ FetchGate → click **Inspect** → **Console** tab. After arming a tab you shou
 
 **Requests return `{"error":"no tab is armed"}`:**
 
-The host is running, but the tab was disarmed because it went to a page FetchGate
-cannot use, such as `about:config`. Arm a tab again.
+The host is running, but the tab was disarmed because it went to one of the browser's
+own pages, such as `about:config`. Arm a tab again. The README explains
+[the other errors](README.md#errors).
 
 **Using two browsers (e.g. Firefox and LibreWolf):**
 
