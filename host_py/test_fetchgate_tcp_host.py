@@ -7,8 +7,6 @@ Run from the project root:
 No external dependencies - standard library only.
 """
 
-from __future__ import annotations
-
 import json
 import os
 import socket
@@ -18,6 +16,7 @@ import sys
 import threading
 import time
 import unittest
+from typing import Optional
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from fetchgate import FetchGateError, FetchGateSizeError, FetchGateTimeoutError
@@ -32,10 +31,10 @@ class MockFetchGate:
 
     def __init__(self, responses: list):
         self._responses = list(responses)
-        self.calls: list[dict] = []
-        self.timeouts: list[float | None] = []
+        self.calls = []
+        self.timeouts = []
 
-    def fetch(self, spec: dict, timeout: float | None = None) -> dict:
+    def fetch(self, spec: dict, timeout: Optional[float] = None) -> dict:
         self.calls.append(spec)
         self.timeouts.append(timeout)
         if not self._responses:
@@ -49,24 +48,28 @@ class MockFetchGate:
 def run_handle_client(
     raw_request: bytes,
     fg: MockFetchGate,
-    nm_dead: threading.Event | None = None,
-) -> dict | None:
+    nm_dead: Optional[threading.Event] = None,
+    end_input: bool = False,
+) -> Optional[dict]:
     """Send raw_request to handle_client in a thread; return parsed response.
 
     Uses socket.socketpair() so no network port is needed. Returns None if
-    handle_client closed the connection without sending any data.
+    handle_client closed the connection without sending any data. end_input
+    tells the host that nothing more will come, like nc -N does.
     """
     if nm_dead is None:
         nm_dead = threading.Event()
     lock = threading.Lock()
     server_sock, client_sock = socket.socketpair()
     try:
-        client_sock.sendall(raw_request)
         t = threading.Thread(
             target=handle_client,
             args=(server_sock, fg, lock, nm_dead),
         )
         t.start()
+        client_sock.sendall(raw_request)
+        if end_input:
+            client_sock.shutdown(socket.SHUT_WR)
 
         buf = b""
         while True:
@@ -171,6 +174,27 @@ class TestHandleClientBadRequests(unittest.TestCase):
         resp = run_handle_client(b"\xff\xfe\n", fg)
         self.assertIn("error", resp)
         self.assertEqual(fg.calls, [])
+
+    def test_json_that_is_not_an_object_returns_error(self):
+        for raw in (b"42", b"null", b"[1]", b'"text"', b"true"):
+            fg = MockFetchGate([])
+            resp = run_handle_client(raw + b"\n", fg)
+            self.assertEqual(resp, {"error": "invalid request: expected a complete JSON object"}, raw)
+            self.assertEqual(fg.calls, [])
+
+    def test_absurdly_nested_json_returns_error(self):
+        fg = MockFetchGate([])
+        resp = run_handle_client(b'{"a":' + b"[" * 200000 + b"]" * 200000 + b"}\n", fg)
+        self.assertIn("Malformed", resp["error"])
+        self.assertEqual(fg.calls, [])
+
+    def test_last_line_without_newline_is_answered(self):
+        # printf '{"url":"/"}' | nc -N 127.0.0.1 9919
+        for raw, calls in ((b'{"url": "/"}', [{"url": "/"}]), (b'{"url": "/', [])):
+            fg = MockFetchGate([{"status": 200}])
+            resp = run_handle_client(raw, fg, end_input=True)
+            self.assertEqual(fg.calls, calls)
+            self.assertIn("status" if calls else "error", resp)
 
     def test_oversized_request_returns_error_without_setting_nm_dead(self):
         # A request that exceeds the 1 MB limit must be rejected before fg.fetch()
@@ -505,7 +529,7 @@ def _wait_until(predicate, timeout: float, interval: float = 0.02) -> bool:
 
 
 def _spawn_host(port: int, **extra_env: str) -> subprocess.Popen:
-    env = dict(os.environ, FETCHGATE_TCP_PORT=str(port), **extra_env)
+    env = {**os.environ, "FETCHGATE_TCP_PORT": str(port), **extra_env}
     p = subprocess.Popen(
         [sys.executable, HOST_SCRIPT],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -706,6 +730,32 @@ class TestUnansweredRequest(unittest.TestCase):
         self.reply(self.next_request()["__fg_id"], "ok")
         caller.join(timeout=5)
         self.assertEqual(answer, [{"body": "ok"}])
+
+
+class TestSettings(unittest.TestCase):
+
+    def test_nonsense_ends_the_host_with_a_clear_message(self):
+        # Without the check, a timeout of 0 fails every request, "inf" breaks them, and
+        # a port that is no number gives a traceback.
+        hosts = [
+            (name, value, maximum, _spawn_host(_free_port(), **{name: value}))
+            for name, maximum in (("FETCHGATE_TIMEOUT", 86400), ("FETCHGATE_TCP_PORT", 65535))
+            for value in ("0", "-1", "abc", "inf", "nan", "1e12")
+        ]
+        for _, _, _, p in hosts:
+            self.addCleanup(_reap, p)
+        for name, value, maximum, p in hosts:
+            self.assertEqual(p.wait(timeout=10), 1, (name, value))
+            self.assertEqual(
+                p.stderr.read().decode().strip(),
+                f"{name} must be a number above 0 and up to {maximum}, not '{value}'",
+            )
+
+    def test_empty_means_default(self):
+        port = _free_port()
+        p = _spawn_host(port, FETCHGATE_TIMEOUT="")
+        self.addCleanup(_reap, p)
+        self.assertTrue(_wait_for_listening(p), "host never started listening")
 
 
 class TestLoopbackOnly(unittest.TestCase):

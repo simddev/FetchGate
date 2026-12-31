@@ -67,12 +67,28 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent))
 from fetchgate import FetchGate, FetchGateError, FetchGateSizeError, FetchGateTimeoutError
 
+
+def _setting(name: str, default: float, maximum: float) -> float:
+    """Read a number from the environment. End the host if it makes no sense.
+
+    A timeout of 0 would make every request fail, and one of "inf" would break them.
+    """
+    text = os.environ.get(name) or str(default)
+    try:
+        value = float(text)
+    except ValueError:
+        value = 0
+    if not 0 < value <= maximum:
+        sys.exit(f"{name} must be a number above 0 and up to {maximum}, not {text!r}")
+    return value
+
+
 TCP_HOST = "127.0.0.1"
 # 9919 is the port every caller expects. FETCHGATE_TCP_PORT overrides it so the
 # process-level tests can run against a real host without colliding with a live
 # browser session, and so a user with a port conflict has a way out.
-TCP_PORT = int(os.environ.get("FETCHGATE_TCP_PORT", "9919"))
-REQUEST_TIMEOUT = float(os.environ.get("FETCHGATE_TIMEOUT", "30"))  # seconds; same as the Java host
+TCP_PORT = int(_setting("FETCHGATE_TCP_PORT", 9919, 65535))
+REQUEST_TIMEOUT = _setting("FETCHGATE_TIMEOUT", 30, 86400)  # seconds; same as the Java host
 RECV_SIZE = 65536
 MAX_RECV_BYTES = 1_048_576  # reject before calling fg.fetch() to avoid false nm_dead
 POLL_INTERVAL = 0.05        # stdin-EOF and accept() tick; sets how fast we release the port
@@ -117,7 +133,10 @@ def handle_client(
         while True:
             chunk = conn.recv(RECV_SIZE)
             if not chunk:
-                return  # client disconnected before sending a complete request
+                if not buf:
+                    return  # client disconnected without a request
+                line = bytes(buf)  # the last line may come without a newline
+                break
             buf.extend(chunk)
             if len(buf) > MAX_RECV_BYTES:
                 _send(conn, {"error": "Request too large (exceeds 1 MB)"})
@@ -129,8 +148,11 @@ def handle_client(
 
         try:
             req = json.loads(line.decode())
-        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        except (ValueError, RecursionError) as exc:  # not JSON, not UTF-8, or absurd
             _send(conn, {"error": f"Malformed request: {exc}"})
+            return
+        if not isinstance(req, dict):
+            _send(conn, {"error": "invalid request: expected a complete JSON object"})
             return
 
         with lock:

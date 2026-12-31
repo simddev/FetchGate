@@ -168,9 +168,13 @@ class TestRead(unittest.TestCase):
         fg = self._fg_with_raw_input(struct.pack("<I", 100) + b"x" * 10)
         self.assertIsNone(fg._read())
 
-    def test_returns_none_when_length_exceeds_1mb_cap(self):
-        fg = self._fg_with_raw_input(struct.pack("<I", 2 * 1024 * 1024))
-        self.assertIsNone(fg._read())
+    def test_reads_replies_up_to_32_mb(self):
+        # Only messages from the host to Firefox are limited to 1 MB.
+        for size, expected in ((3_000_000, 3_000_000), (33_554_432, 33_554_432), (33_554_433, None)):
+            frame = b'{"body": "' + b"x" * (size - 12) + b'"}'
+            self.assertEqual(len(frame), size)
+            msg = self._fg_with_raw_input(struct.pack("<I", size) + frame)._read()
+            self.assertEqual(msg and len(msg["body"]) + 12, expected)
 
     def test_returns_none_on_malformed_json(self):
         bad = b"this is not json"
@@ -214,6 +218,11 @@ class TestFetch(unittest.TestCase):
         self.assertIn("req", env)
         self.assertIsInstance(env["req"], str)   # must be a string, not an object
         self.assertEqual(json.loads(env["req"]), spec)
+
+    def test_envelope_says_how_large_a_reply_may_be(self):
+        fg, out = make_fg({"__fg_id": 1, "status": 200, "body": "ok"})
+        fg.fetch({"url": "/"})
+        self.assertEqual(read_sent(out)["max_reply"], 33_554_432)
 
     def test_fg_id_stripped_from_returned_response(self):
         fg, _ = make_fg({"__fg_id": 1, "status": 200, "body": "hello"})

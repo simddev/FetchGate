@@ -30,7 +30,7 @@ Notes
 - Responses with {"error": "..."} are returned normally, not raised.
   FetchGateError is raised if the NM connection is lost. FetchGateSizeError
   (a subclass) is raised if a request exceeds the 1 MB NM limit - the
-  connection remains alive in that case.
+  connection remains alive in that case. Replies can be up to 32 MB.
 - By default there is no request timeout: fetch() blocks until the extension
   replies or the NM connection is closed. If the browser network request hangs
   (e.g. a slow or unresponsive server), the script will block indefinitely.
@@ -52,7 +52,7 @@ class FetchGateError(Exception):
 
 
 class FetchGateSizeError(FetchGateError):
-    """Raised when a message exceeds the 1 MB Native Messaging limit.
+    """Raised when a request exceeds the 1 MB Native Messaging limit.
 
     A subclass of FetchGateError, but does NOT indicate a broken NM connection  - 
     the connection remains alive and subsequent requests can succeed.
@@ -75,8 +75,9 @@ class FetchGate:
     header + UTF-8 JSON payload) directly on stdin/stdout.
     """
 
-    _MAX_BYTES = 1_048_576  # Firefox's hard 1 MB NM message cap
-    _buf = b""              # received, but not yet returned by _read()
+    _MAX_BYTES = 1_048_576         # Firefox's hard cap for messages from the host
+    _MAX_REPLY_BYTES = 33_554_432  # 32 MB; the other direction has no such cap
+    _buf = b""                     # received, but not yet returned by _read()
 
     def __init__(self) -> None:
         # Capture the real stdin/stdout before anything else touches them.
@@ -135,7 +136,9 @@ class FetchGate:
         req_id = self._seq
         deadline = None if timeout is None else time.monotonic() + timeout
 
-        self._write({"__fg_id": req_id, "req": json.dumps(spec)})
+        # max_reply is for the extension. It sends at most 1 MB to a host that does not
+        # say how much it can take, because hosts up to version 0.3.7 cannot take more.
+        self._write({"__fg_id": req_id, "max_reply": self._MAX_REPLY_BYTES, "req": json.dumps(spec)})
 
         while True:
             msg = self._read(deadline)
@@ -165,6 +168,7 @@ class FetchGate:
         Raises FetchGateTimeoutError at the deadline. What has arrived by then stays
         in _buf, so the next read continues in the middle of the frame if need be.
         """
+        self._buf = bytearray(self._buf)  # grows without being copied for every chunk
         while len(self._buf) < size:
             if deadline is not None:
                 left = deadline - time.monotonic()
@@ -182,7 +186,7 @@ class FetchGate:
         if not self._fill(4, deadline):
             return None  # EOF - Firefox closed the connection
         length = struct.unpack("<I", self._buf[:4])[0]
-        if length > self._MAX_BYTES:
+        if length > self._MAX_REPLY_BYTES:
             return None  # malformed / oversized frame
         if not self._fill(4 + length, deadline):
             return None  # truncated frame
