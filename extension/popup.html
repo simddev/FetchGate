@@ -13,6 +13,10 @@
       color: #e0e0e0;
     }
 
+    /* The small controls are buttons, so that they can be reached with the keyboard. */
+    button { border: none; color: inherit; }
+    button:focus-visible { outline: 2px solid #88bbff; outline-offset: 1px; }
+
     /* ── Header ── */
     #header {
       display: flex;
@@ -55,7 +59,9 @@
       color: #999;
       font-size: 12px;
       line-height: 1.5;
+      overflow-wrap: anywhere;
     }
+    #status-detail .hint { color: #888; font-size: 11px; }
 
     /* ── Action button ── */
     #action-block {
@@ -66,7 +72,6 @@
     #action-btn {
       width: 100%;
       padding: 7px 0;
-      border: none;
       border-radius: 5px;
       font-size: 13px;
       font-weight: 600;
@@ -101,6 +106,14 @@
     }
     #shortcut-row:hover { color: #fff; }
 
+    #shortcut-val {
+      font-family: monospace;
+      font-size: 11px;
+      background: #2e2e2e;
+      padding: 1px 5px;
+      border-radius: 3px;
+      cursor: pointer;
+    }
     #shortcut-val.recording {
       background: #1a3a5c;
       color: #88bbff;
@@ -113,13 +126,6 @@
       0%, 100% { opacity: 1; }
       50%       { opacity: 0.5; }
     }
-    #shortcut-row #shortcut-val {
-      font-family: monospace;
-      font-size: 11px;
-      background: #2e2e2e;
-      padding: 1px 5px;
-      border-radius: 3px;
-    }
 
     .host-help {
       display: inline-block;
@@ -127,7 +133,7 @@
       font-size: 11px;
       line-height: 1;
       background: #2e2e2e;
-      color: #777;
+      color: #999;
       padding: 2px 4px;
       border-radius: 3px;
       cursor: pointer;
@@ -168,7 +174,7 @@
       font-family: monospace;
       font-size: 11px;
       background: #2e2e2e;
-      color: #777;
+      color: #999;
       padding: 1px 5px;
       border-radius: 3px;
       cursor: pointer;
@@ -211,7 +217,7 @@
   <div id="options-block">
     <div class="option-row" id="shortcut-row" title="Click to record a new shortcut">
       <span>Shortcut</span>
-      <span id="shortcut-val"> - </span>
+      <button id="shortcut-val"> - </button>
     </div>
     <div class="option-row" id="autoarm-row">
       <span>Auto-arm this URL</span>

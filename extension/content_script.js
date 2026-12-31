@@ -1,14 +1,9 @@
 'use strict';
 
 (function () {
-    const NM_LIMIT_BYTES = 1_000_000;
-
-    // Guard against double-injection: once the IIFE runs to completion, the
-    // second executeScript call hits this check and returns early. Because
-    // NM_LIMIT_BYTES is declared inside the IIFE (not at file scope), re-injection
-    // does not produce a "redeclaration of const" SyntaxError before this line runs.
-    // The returned origin tells background.js that the script really is in place here,
-    // and which site this is.
+    // Guard against double-injection: once the IIFE has run to completion, the next
+    // executeScript call hits this check and returns early. The returned origin tells
+    // background.js that the script really is in place here, and which site this is.
     if (window.__fetchGateInstalled) return location.origin;
     window.__fetchGateInstalled = true;
 
@@ -27,14 +22,25 @@
 
     // Web pages cannot reach runtime.onMessage in a content script (Firefox
     // enforces isolation), so no sender-origin check is needed here.
-    browser.runtime.onMessage.addListener((request, _sender, sendResponse) => {
+    browser.runtime.onMessage.addListener(({ request, maxReply }, _sender, sendResponse) => {
         const work = (request.js != null) ? executeJs(request) : executeFetch(request);
         unanswered.add(sendResponse);
         work.catch(e => ({ error: errorText(e) })).then(reply => {
+            // The host drops the connection if it gets more than it can take. Measure the
+            // whole reply as it will be sent: headers and escaping count as well, and so
+            // does every byte of a character that takes several in UTF-8.
+            const size = new TextEncoder().encode(JSON.stringify(reply)).byteLength;
+            if (size > maxReply) reply = { error: `response too large (${size} bytes, the limit is ${maxReply})` };
             if (unanswered.delete(sendResponse)) sendResponse(reply);
         });
         return true; // keep the message channel open while the Promise resolves
     });
+
+    // The code of callers runs in here too. With the extension's own functions it could
+    // change FetchGate's settings, and so have a tab on another site armed. Take them
+    // away; nothing below needs them.
+    Reflect.deleteProperty(globalThis, 'browser');
+    Reflect.deleteProperty(globalThis, 'chrome');
 
     // Code can throw anything, not just Error objects. Always return some text: an error
     // field without a value is dropped from the JSON, leaving the caller with a bare {}.
@@ -91,14 +97,7 @@
                 }
             }
 
-            const reply = { result: serialized };
-
-            const replyBytes = new TextEncoder().encode(JSON.stringify(reply)).byteLength;
-            if (replyBytes > NM_LIMIT_BYTES) {
-                return { error: `result too large (${replyBytes} bytes serialized; Native Messaging limit is 1 MB)` };
-            }
-
-            return reply;
+            return { result: serialized };
         } catch (e) {
             return { error: errorText(e) };
         }
@@ -126,34 +125,26 @@
             const headers = Object.create(null);
             response.headers.forEach((value, name) => { headers[name] = value; });
 
-            const body = await response.text();
-
-            const reply = {
+            return {
                 status:     response.status,
                 statusText: response.statusText,
                 headers,
-                body,
+                body:       await bodyText(response),
             };
-
-            // Firefox's Native Messaging protocol caps messages at 1 MB. A reply
-            // that is too large would cause Firefox to silently close the port when
-            // background.js tries to postMessage it to the native host. Reject early
-            // with a clear error instead. Measure the full serialised reply - not
-            // just the body - because headers, status fields, and JSON escaping of
-            // quote/backslash-heavy bodies all contribute to the final wire size.
-            // TextEncoder gives true UTF-8 byte count; string .length undercounts
-            // multi-byte characters (e.g. one CJK char = 3 UTF-8 bytes).
-            // background.js adds ~20 bytes of __fg_id envelope on top, so
-            // 1 000 000 bytes is a safe ceiling with ample headroom.
-            const replyBytes = new TextEncoder().encode(JSON.stringify(reply)).byteLength;
-            if (replyBytes > NM_LIMIT_BYTES) {
-                return { error: `response too large (${replyBytes} bytes serialized; Native Messaging limit is 1 MB)` };
-            }
-
-            return reply;
         } catch (e) {
             return { error: errorText(e) };
         }
+    }
+
+    // The body as text. response.text() would take every body for UTF-8. Most are, and
+    // servers often declare something else by mistake, so try UTF-8 first. Text in another
+    // encoding practically never passes for UTF-8; then the declared encoding is used.
+    async function bodyText(response) {
+        const bytes = await response.arrayBuffer();
+        const declared = /charset\s*=\s*["']?([^\s;"']+)/i.exec(response.headers.get('content-type') ?? '');
+        try { return new TextDecoder('utf-8', { fatal: true }).decode(bytes); } catch (_) {}
+        try { return new TextDecoder(declared?.[1]).decode(bytes); } catch (_) {} // unknown name
+        return new TextDecoder().decode(bytes);
     }
 
     return location.origin;

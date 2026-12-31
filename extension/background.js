@@ -11,11 +11,12 @@ browser.runtime.onInstalled.addListener(({ reason }) => {
 // This is the single source of truth.
 let armedTabId = null;
 
-// The site (origin) the armed tab is on. Saved along with its ID, see saveArmedTab().
-let armedSite = null;
-
 // True while arm() has claimed a tab whose page is not ready for requests yet.
 let arming = false;
+
+// True while the armed tab is on a page that FetchGate cannot work on, such as a PDF.
+// The tab stays armed: it works again as soon as it leaves that page.
+let pageBlocked = false;
 
 // Goes up with every arm() and disarm(). Injecting the content script can take as
 // long as the page takes to load, so whoever waits for it compares this before and
@@ -34,6 +35,7 @@ let port = null;
 // Reset to false each time connect() opens a new port.
 // Set to true either when the first NM message arrives (immediate confirmation)
 // or when the 400 ms timer fires without a disconnect (fallback for idle hosts).
+// Until then the badge does not say ON: the host may still be starting, or fail to.
 // Checked by onDisconnect to distinguish "host not found" from "host stopped".
 let hostConfirmed = false;
 
@@ -51,53 +53,57 @@ let lastDisarmedTabId = null;
 
 // Auto-arm: site on which a tab is automatically armed when it loads.
 // Kept in sync with storage so onUpdated can check without a storage round-trip.
-let autoArmUrl      = null;
-let autoArmEnabled  = false;
-let autoArmHostname = null; // cached siteKey() of autoArmUrl; null disables auto-arm
+let autoArmUrl     = null;
+let autoArmEnabled = false;
+let autoArmSite    = null; // cached siteKey() of autoArmUrl; null disables auto-arm
 
 browser.storage.onChanged.addListener((changes) => {
     if ('autoArmUrl' in changes) {
         autoArmUrl = changes.autoArmUrl.newValue ?? null;
-        syncAutoArmHostname();
+        syncAutoArmSite();
     }
     if ('autoArmEnabled' in changes) autoArmEnabled = changes.autoArmEnabled.newValue ?? false;
 });
 
+// What is stored about the armed tab, see saveArmedTab().
+const ARMED_KEYS = ['armedTabId', 'armedSite', 'armedPage'];
+
 // Restore armed state after an extension reload or browser restart, then run the
 // auto-arm startup scan if no previously armed tab was restored.
-browser.storage.local.get(['armedTabId', 'armedSite', 'autoArmUrl', 'autoArmEnabled']).then(async ({ armedTabId: savedId, armedSite: savedSite, autoArmUrl: savedUrl, autoArmEnabled: savedEnabled }) => {
-    autoArmUrl = savedUrl ?? null;
-    syncAutoArmHostname();
-    autoArmEnabled = savedEnabled ?? false;
+browser.storage.local.get().then(async (saved) => {
+    autoArmUrl = saved.autoArmUrl ?? null;
+    syncAutoArmSite();
+    autoArmEnabled = saved.autoArmEnabled ?? false;
 
-    if (savedId != null) {
+    if (saved.armedTabId != null) {
         // Tab IDs only mean something until the browser closes: the next session hands
-        // out the same numbers again. If the tab is not on the site that was armed, the
-        // ID belongs to some other tab now, and arming that would open it up to callers.
-        const tab = await browser.tabs.get(savedId).catch(() => null);
-        const found = tab && savedSite && originOf(tab.url) === savedSite;
-        if (found && await arm(savedId) !== false) return; // armed, or the user stepped in
+        // out the same numbers again. The saved ID may belong to some other tab now, and
+        // arming that would open it up to callers. So only tabs on the site that was
+        // armed count, and of these rather the ones on the same page. The ID decides only
+        // between tabs on the same page. If it is still not clear which one it was, the
+        // user has to say. (Version 0.3.7 did not save the page. When it is updated, the
+        // browser keeps running, so the ID still holds.)
+        const tabs   = await browser.tabs.query({});
+        const onSite = tabs.filter(tab => saved.armedSite && originOf(tab.url) === saved.armedSite);
+        const onPage = onSite.filter(tab => !saved.armedPage || tab.url === saved.armedPage);
+        const left   = onPage.length > 0 ? onPage : onSite;
+        const tab    = onPage.find(tab => tab.id === saved.armedTabId) ?? (left.length === 1 ? left[0] : null);
+        if (tab && await arm(tab.id, true) !== false) return; // armed, or the user stepped in
         if (armedTabId !== null) return;
-        browser.storage.local.remove(['armedTabId', 'armedSite']);
+        browser.storage.local.remove(ARMED_KEYS);
     }
 
-    if (autoArmHostname && autoArmEnabled) {
+    if (autoArmSite && autoArmEnabled) {
         const tabs = await browser.tabs.query({});
         if (armedTabId !== null) return;
-        for (const tab of tabs) {
-            if (!tab.url || !matchesAutoArm(tab.url)) continue;
-            if (tab.discarded) {
-                // Force the tab to load so onUpdated fires and arms it.
-                browser.tabs.reload(tab.id).catch(() => {});
-            } else if (tab.status === 'complete') {
-                arm(tab.id);
-            }
-            // status === 'loading': onUpdated catches it when complete.
+        const tab = tabs.find(tab => matchesAutoArm(tab.url));
+        if (tab) {
+            arm(tab.id);
             return;
         }
     }
 
-    if (savedId != null) {
+    if (saved.armedTabId != null) {
         notify('FetchGate Disarmed',
                'FetchGate was restarted and could not find the tab that was armed. Arm it again to continue.');
     }
@@ -122,7 +128,9 @@ function connect() {
     // again, the new port is a different object and this disconnect must be ignored.
     const thisPort = browser.runtime.connectNative('fetchgate');
     port = thisPort;
-    thisPort.onMessage.addListener(onRequestFromHost);
+    // The replies go to the port that brought the request. The global one may be a newer
+    // connection by the time a slow request is done.
+    thisPort.onMessage.addListener(msg => onRequestFromHost(msg, thisPort));
 
     // Reset confirmation state for this new connection.
     // Give the host 400 ms to stay alive as a fallback: if the host binary is
@@ -137,8 +145,8 @@ function connect() {
     const armedTabAtConnect = armedTabId;
     confirmTimer = setTimeout(() => {
         confirmTimer = null;
-        hostConfirmed = true;
-        if (armedTabId !== null && armedTabId === armedTabAtConnect) {
+        confirmHost();
+        if (armedTabId !== null && armedTabId === armedTabAtConnect && !pageBlocked) {
             notify('FetchGate Armed', 'Tab is ready - requests will be routed through this tab.');
         }
     }, 400);
@@ -152,11 +160,12 @@ function connect() {
         const err = thisPort.error;
         console.log('[FetchGate] Native host disconnected.', err ? err.message : '');
         port = null;
+        const reason = err ? ` (${err.message.replace(/\.$/, '')})` : '';
         if (armedTabId !== null) {
-            showBadge(armedTabId);
+            showBadge();
             if (!hostConfirmed && err) {
                 notify('FetchGate - Host Not Found',
-                       'The native host could not be started. Open the popup and press ? for setup instructions.');
+                       `The browser could not use the native host${reason}. Open the popup and press ? for setup instructions.`);
             } else if (!hostConfirmed) {
                 // No error means the browser did start the host, and it quit by itself.
                 // The usual reason: another browser's host already has the port.
@@ -164,7 +173,7 @@ function connect() {
                        'The native host started but quit right away. If a tab is armed in another browser, disarm it there first, then reconnect.');
             } else {
                 notify('FetchGate - Native Host Disconnected',
-                       'The host process has stopped. Click the toolbar button to reconnect.');
+                       `The host process has stopped${reason}. Click the toolbar button to reconnect.`);
             }
         }
     });
@@ -172,100 +181,157 @@ function connect() {
     console.log('[FetchGate] Connecting to native host...');
 }
 
+// The host works: it has stayed alive for a moment, or it has sent a request.
+function confirmHost() {
+    if (hostConfirmed) return;
+    hostConfirmed = true;
+    showBadge();
+}
+
+// Replies may be this big. More would take the browser so long to pass on that the
+// request times out: it needs about 7 s for 32 MB, but 20 s for 50 MB.
+const MAX_REPLY = 32 * 1024 * 1024;
+
+// The limit for a host that does not say how much it can take. Hosts up to version 0.3.7
+// drop the connection at anything over 1 MB.
+const MAX_REPLY_OLD_HOST = 1_000_100;
+
 // Forward the request to the armed tab's content script, then send the
 // response back to the host.
-// The host sends an envelope: { __fg_id: N, req: "ESCAPED_JSON" }.
+// The host sends an envelope: { __fg_id: N, max_reply: BYTES, req: "ESCAPED_JSON" }.
 // __fg_id is echoed in every response so the host can match replies to
 // requests and discard stale ones. req is parsed with JSON.parse() here,
 // which validates JSON structure before anything reaches the content script.
-async function onRequestFromHost(msg) {
+async function onRequestFromHost(msg, replyPort) {
     // A message from the host proves it started successfully.
     // Set now so onDisconnect doesn't misreport a fast-running host as "not found".
-    hostConfirmed = true;
+    confirmHost();
 
-    const id        = msg.__fg_id;
-    // Capture the port that delivered this request. The fetch() is async and may
-    // outlive the current port (e.g. if the host disconnects and reconnects before
-    // the fetch resolves). Replying to the originating port rather than the current
-    // global port prevents late replies from leaking into a newer host session.
-    const replyPort = port;
-
-    function reply(r) {
-        if (replyPort) {
-            try { replyPort.postMessage(r); }
-            catch (_) { console.error('[FetchGate] Cannot reply - port disconnected mid-request.'); }
-        } else {
-            console.error('[FetchGate] Cannot reply - originating port disconnected.');
-        }
-    }
-
-    let request;
+    let response;
     try {
-        request = JSON.parse(msg.req);
+        const request = JSON.parse(msg.req);
+        // __fg_id is added below, so leave a little room for it.
+        const maxReply = Math.min(msg.max_reply ?? MAX_REPLY_OLD_HOST, MAX_REPLY) - 100;
+        response = await runInArmedTab(request, maxReply).catch(e => ({ error: e.message }));
     } catch (e) {
-        reply({ __fg_id: id, error: 'invalid request JSON: ' + e.message });
-        return;
-    }
-
-    if (armedTabId === null) {
-        reply({ __fg_id: id, error: 'no tab is armed' });
-        return;
+        response = { error: 'invalid request JSON: ' + e.message };
     }
 
     try {
-        const response = await browser.tabs.sendMessage(armedTabId, request);
-        reply({ __fg_id: id, ...(response ?? { error: 'no response from content script' }) });
+        replyPort.postMessage({ __fg_id: msg.__fg_id, ...response });
+    } catch (_) {
+        console.error('[FetchGate] Cannot reply - port disconnected mid-request.');
+    }
+}
+
+// How long a request waits for the page. Less than the 30 s after which the hosts give
+// up: a request must not run when its caller has long been told that it failed.
+const PAGE_TIMEOUT = 20_000;
+
+async function runInArmedTab(request, maxReply) {
+    if (armedTabId === null) return { error: 'no tab is armed' };
+    const tabId = armedTabId;
+    const attempt = armAttempt;
+    let timedOut = false;
+    let timer;
+    const timeout = new Promise(resolve => {
+        timer = setTimeout(() => { timedOut = true; resolve(); }, PAGE_TIMEOUT);
+    });
+
+    // First make sure that the content script is there. Usually it is. But the page may
+    // still be loading, or the browser has unloaded the tab, or it has crashed.
+    const site = await Promise.race([inject(tabId, () => attempt === armAttempt && !timedOut, true), timeout]);
+    clearTimeout(timer);
+    if (attempt !== armAttempt) return { error: 'the tab was disarmed before the request could run' };
+    if (timedOut)      return { error: 'the page in the armed tab is still loading or busy' };
+    if (site === null) return { error: 'the browser does not let extensions work on the page in the armed tab' };
+    if (!site)         return { error: 'the page in the armed tab has crashed' };
+
+    // Send the request only once, whatever happens. Even if this fails it may have run, and
+    // running it twice could do damage. The browser saying that there was nobody to receive
+    // it proves nothing: it says the same if the page crashes while it is at work.
+    try {
+        return await browser.tabs.sendMessage(tabId, { request, maxReply })
+            ?? { error: 'no response from content script' };
     } catch (e) {
-        reply({ __fg_id: id, error: e.message });
+        if (!e.message.includes('Receiving end does not exist')) throw e;
+        return { error: 'the tab navigated away before the request finished' };
     }
 }
 
 // ─── Tab arming ──────────────────────────────────────────────────────────────
 
-// The armed tab's badge. Firefox clears it on every navigation, so it is set again
-// after each page load - by then the host may be gone, so never assume it is there.
-function showBadge(tabId) {
-    const connected = port !== null;
-    browser.browserAction.setBadgeText({ text: connected ? 'ON' : 'ERR', tabId });
-    browser.browserAction.setBadgeBackgroundColor({ color: connected ? '#00aa00' : '#cc0000', tabId });
+// The armed tab's badge. Firefox clears it on every navigation, so it is set again for
+// each new page. ON is a promise that requests work, so it takes a page that lets them
+// run and a host that is up.
+function showBadge() {
+    if (armedTabId === null || arming) return;
+    if (!port || pageBlocked) setBadge(armedTabId, 'ERR', '#cc0000');
+    else if (hostConfirmed)   setBadge(armedTabId, 'ON',  '#00aa00');
+    else                      setBadge(armedTabId, '…',   '#666666');
 }
 
-// Remember the armed tab, so that reloading or updating the extension does not lose it.
-function saveArmedTab(tabId, site) {
-    armedSite = site;
-    browser.storage.local.set({ armedTabId: tabId, armedSite: site });
+function setBadge(tabId, text, color) {
+    // These fail if the tab has just been closed. Then there is no badge to set.
+    browser.browserAction.setBadgeText({ text, tabId }).catch(() => {});
+    if (color) browser.browserAction.setBadgeBackgroundColor({ color, tabId }).catch(() => {});
 }
 
-// Put the content script into a tab. Resolves to the origin it runs on, or to null if
-// the page does not allow it. Only the script's own return value proves that it ran:
-// on some pages (about:support, about:addons) Firefox reports success without running it.
+// Remember the armed tab, so that restarting the browser or updating the extension does
+// not lose it. For a tab in a private window leave out where it is: nothing about the
+// pages in there may be written to the disk. Such a tab has to be armed again by hand.
+async function saveArmedTab(tabId) {
+    const attempt = armAttempt;
+    const tab = await browser.tabs.get(tabId).catch(() => null);
+    if (!tab || attempt !== armAttempt) return;
+    const where = tab.incognito ? null : { armedSite: originOf(tab.url), armedPage: tab.url };
+    browser.storage.local.set({ armedTabId: tabId, armedSite: null, armedPage: null, ...where });
+}
+
+// Put the content script into a tab. Resolves to the origin it runs on, to null if the
+// page does not allow it, or to undefined if there is no page to put it into. Only the
+// script's own return value proves that it ran: on some pages (about:support, about:addons)
+// Firefox reports success without running it.
 //
 // A tab also refuses scripts while the server has not answered yet, or when one page
-// replaces another before it has loaded. So a refusal only counts once the tab has
-// finished loading; until then keep trying, unless the attempt is outdated.
-async function inject(tabId, attempt) {
-    while (attempt === armAttempt) {
-        let loading = false;
-        let problem = 'the page did not run the script';
+// replaces another before it has loaded. So a refusal only counts if the tab has finished
+// loading and it is not the first one. Until then keep trying, as long as isWanted() says
+// that somebody is waiting for the result.
+//
+// Some tabs have no page at all: the browser has unloaded it to save memory, or has not
+// loaded it yet after a restart, or it has crashed. mayReload brings it back.
+async function inject(tabId, isWanted, mayReload = false) {
+    let patience = 1; // how many refusals in a row to put up with
+    while (isWanted()) {
+        const tab = await browser.tabs.get(tabId).catch(() => null);
+        if (!tab) return;
+        let problem = null;
         try {
-            loading = (await browser.tabs.get(tabId)).status === 'loading';
             const [site] = await browser.tabs.executeScript(tabId, { file: 'content_script.js' });
             if (site) return site;
         } catch (e) {
             problem = e.message;
         }
-        if (!loading) {
-            console.error('[FetchGate] Script injection failed:', problem);
-            return null;
+        if (tab.status !== 'loading' && (tab.discarded || patience-- <= 0)) {
+            // A crashed tab still has its address, but only pretends to run the script.
+            const hasNoPage = tab.discarded || (!problem && /^https?:/.test(tab.url));
+            if (!hasNoPage || !mayReload) {
+                console.error('[FetchGate] Script injection failed:', problem ?? 'the page did not run the script');
+                return hasNoPage ? undefined : null;
+            }
+            mayReload = false;
+            patience = 15; // it takes a moment until the tab says that it is loading
+            await browser.tabs.reload(tabId).catch(() => {});
         }
         await new Promise(resolve => setTimeout(resolve, 200));
     }
-    return null;
 }
 
 // Arm a tab while no other is armed. Resolves to true once it is armed, to false if its
 // page cannot be used, and to undefined if another tab is armed or this was cancelled.
-async function arm(tabId) {
+// A tab that wasArmed before a restart stays armed on such a page, as it would without
+// the restart: perhaps there is just no network yet. See onNewPage().
+async function arm(tabId, wasArmed = false) {
     if (armedTabId !== null) return;
     explicitlyDisarmedTabId = null;   // user is arming; lift the explicit-disarm suppression
     // Claim the slot synchronously before any await to prevent concurrent arm() calls
@@ -273,17 +339,19 @@ async function arm(tabId) {
     // If injection fails, the slot is released so future auto-arm attempts can retry.
     armedTabId = tabId;
     arming = true;
+    pageBlocked = false;
     const attempt = ++armAttempt;
-    const site = await inject(tabId, attempt);
+    const site = await inject(tabId, () => attempt === armAttempt, true);
     if (attempt !== armAttempt) return; // disarmed meanwhile; the state is not ours any more
     arming = false;
-    if (!site) {
+    pageBlocked = site === null && wasArmed;
+    if (!site && !pageBlocked) {
         armedTabId = null;
         return false; // leave badge unchanged; tab is not armed
     }
 
     lastDisarmReason = null;
-    saveArmedTab(tabId, site);
+    saveArmedTab(tabId);
 
     if (!port) {
         // connect() defers the "Armed" notification by 400 ms so that if the host
@@ -294,7 +362,7 @@ async function arm(tabId) {
         // Port already alive - host is confirmed running, notify immediately.
         notify('FetchGate Armed', 'Tab is ready - requests will be routed through this tab.');
     }
-    showBadge(tabId);
+    showBadge();
 
     console.log('[FetchGate] Tab armed:', tabId);
     return true;
@@ -326,18 +394,23 @@ async function armByUser(tabId) {
     }
     if (armed === false) {
         notify('FetchGate - Cannot Arm This Tab',
-               'The browser does not let extensions work on this page. Its own pages, PDFs, raw JSON and error pages cannot be armed.');
+               'The browser does not let extensions work on this page. Its own pages, error pages, PDFs, raw JSON, audio, video and local files cannot be armed.');
     }
 }
 
 function disarm(tabId, reason, releaseHost = false) {
+    release(tabId, reason, releaseHost);
+    forgetArmedTab(reason);
+}
+
+function release(tabId, reason, releaseHost) {
     armedTabId        = null;
     arming            = false;
+    pageBlocked       = false;
     armAttempt++;     // whoever still waits for this tab's page is outdated
     lastDisarmReason  = reason || null;
     lastDisarmedTabId = tabId;
-    browser.storage.local.remove(['armedTabId', 'armedSite']);
-    browser.browserAction.setBadgeText({ text: '', tabId });
+    setBadge(tabId, '');
     if (releaseHost) {
         explicitlyDisarmedTabId = tabId;
         if (port) {
@@ -356,24 +429,38 @@ function disarm(tabId, reason, releaseHost = false) {
             oldPort.disconnect();
         }
     }
-    if (reason) notify('FetchGate Disarmed', reason);
     console.log('[FetchGate] Tab disarmed:', tabId);
+}
+
+function forgetArmedTab(reason) {
+    browser.storage.local.remove(ARMED_KEYS);
+    if (reason) notify('FetchGate Disarmed', reason);
 }
 
 function reconnect() {
     if (armedTabId === null || arming || port) return;
     connect();
-    // connect() never touches the badge, so without this it stays ERR while the
-    // popup reads port as live and reports "Host: connected".
-    // If the host fails again, onDisconnect puts ERR back.
-    showBadge(armedTabId);
+    // Take ERR off the badge while the host starts. If it fails again, onDisconnect
+    // puts it back.
+    showBadge();
 }
 
-// Called by popup.js - let variables are not properties of window,
-// so bg.armedTabId / bg.port would return undefined.
+// ─── Popup ───────────────────────────────────────────────────────────────────
+
 function getState() {
-    return { armedTabId, arming, portConnected: !!port, lastDisarmReason, lastDisarmedTabId };
+    const host = !port ? 'off' : hostConfirmed ? 'on' : 'starting';
+    return { armedTabId, arming, pageBlocked, host, lastDisarmReason, lastDisarmedTabId };
 }
+
+// The popup sends messages instead of calling these functions on the background page:
+// in a private window getBackgroundPage() returns null.
+// Content scripts can send messages too, and they run code for callers, who must not be
+// able to arm another tab. So listen to the popup only.
+const POPUP_CALLS = { getState, armByUser, disarm, reconnect, startShortcutVerification };
+browser.runtime.onMessage.addListener(({ call, args }, sender) => {
+    if (sender.url !== browser.runtime.getURL('popup.html')) return;
+    return Promise.resolve(POPUP_CALLS[call](...args));
+});
 
 // ─── Keyboard shortcut ───────────────────────────────────────────────────────
 
@@ -433,51 +520,68 @@ function siteKey(url) {
     return originOf(url)?.replace('://www.', '://') ?? null;
 }
 
-function syncAutoArmHostname() {
-    autoArmHostname = siteKey(autoArmUrl);
+function syncAutoArmSite() {
+    autoArmSite = siteKey(autoArmUrl);
 }
 
 function matchesAutoArm(tabUrl) {
-    return autoArmHostname !== null && siteKey(tabUrl) === autoArmHostname;
+    return autoArmSite !== null && siteKey(tabUrl) === autoArmSite;
 }
 
 // If the armed tab is closed, clear state.
-browser.tabs.onRemoved.addListener((tabId) => {
-    if (tabId === armedTabId) {
-        disarm(tabId, 'The armed tab was closed.', true);
+browser.tabs.onRemoved.addListener((tabId, { isWindowClosing }) => {
+    if (tabId !== armedTabId) return;
+    const reason = 'The armed tab was closed.';
+    if (!isWindowClosing) {
+        disarm(tabId, reason, true);
+        return;
     }
+    // Perhaps the whole browser is quitting. Then the tab comes back with the next start
+    // and is armed again, so it has to stay saved. Only forget it if the browser goes on.
+    release(tabId, reason, true);
+    const attempt = armAttempt;
+    setTimeout(async () => {
+        const windows = await browser.windows.getAll();
+        if (windows.length > 0 && attempt === armAttempt) forgetArmedTab(reason);
+    }, 3000);
 });
 
-// If the armed tab navigates to a new page, re-inject the content script
-// (the previous page's content script is destroyed on navigation).
-// If re-injection fails (e.g. navigated to a privileged page), disarm so
-// the badge does not falsely show ON for a tab that cannot serve requests.
-// Also auto-arms any tab that finishes loading on the configured hostname
-// when no tab is currently armed.
+let newPages = 0; // counts the pages the armed tab goes through
+
+// The armed tab shows a new page. The content script went away with the old one, so put
+// it into this one as well.
+async function onNewPage(tabId) {
+    const attempt = armAttempt;
+    const page = ++newPages;
+    // By the time the script is in place, the user may have disarmed the tab (or armed a
+    // different one), or the tab may have moved on. Then this page does not matter any more.
+    const isCurrent = () => attempt === armAttempt && page === newPages;
+    const site = await inject(tabId, isCurrent);
+    if (!isCurrent()) return;
+    if (site === null) {
+        // Disarm on the browser's own pages, where FetchGate can never work. Anything else
+        // is temporary: the site is down, or the tab shows a PDF and will leave it again.
+        // That goes for about:blank as well, and a tab that crashes claims to be on it for
+        // a moment.
+        const tab = await browser.tabs.get(tabId).catch(() => null);
+        if (!isCurrent()) return;
+        if (tab && /^(about:(?!blank$)|chrome:|moz-extension:|resource:|file:)/.test(tab.url)) {
+            disarm(tabId, 'The tab navigated to a restricted page - re-arm to continue.');
+            return;
+        }
+    }
+    pageBlocked = site === null; // a crashed tab is not blocked: the next request reloads it
+    showBadge();
+}
+
+// Takes care of the armed tab when it navigates. Also auto-arms any tab that finishes
+// loading on the configured site when no tab is currently armed.
 browser.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+    // A new page announces itself with its address, long before all its pictures are there.
     // While the tab is still being armed, arm() itself waits for the page.
-    if (tabId === armedTabId && !arming && changeInfo.status === 'complete') {
-        const attempt = armAttempt;
-        inject(tabId, attempt).then(site => {
-            // Guard: the user may have disarmed (or armed a different tab) while the
-            // script was being injected. Only act if this tab is still armed.
-            if (attempt !== armAttempt) return;
-            if (site) {
-                if (site !== armedSite) saveArmedTab(tabId, site);
-                // Re-apply the badge - Firefox resets per-tab badge text on navigation.
-                showBadge(tabId);
-                return;
-            }
-            // Only disarm when the tab is genuinely on a privileged page where
-            // content-script injection is impossible (about:, chrome:, etc.).
-            // For normal HTTPS pages, injection failures are transient (SPA
-            // navigation mid-flight) and should not disrupt the armed state -
-            // the existing content script usually still works.
-            const url = tab.url || '';
-            if (!url || /^(about:|chrome:|moz-extension:|resource:|file:)/.test(url)) {
-                disarm(tabId, 'The tab navigated to a restricted page - re-arm to continue.');
-            }
-        });
+    if (tabId === armedTabId && !arming && (changeInfo.url || changeInfo.status === 'complete')) {
+        if (changeInfo.url) saveArmedTab(tabId);
+        onNewPage(tabId);
     }
 
     if (changeInfo.status === 'complete') {

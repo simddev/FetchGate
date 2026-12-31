@@ -29,6 +29,7 @@
   "browser_action": {
     "default_title": "FetchGate",
     "default_popup": "popup.html",
+    "default_area": "navbar",
     "default_icon": {
       "16": "icon-16.svg",
       "32": "icon-16.svg",

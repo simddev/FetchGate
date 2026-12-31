@@ -9,12 +9,13 @@ const shortcutRow  = document.getElementById('shortcut-row');
 const autoarmRight = document.getElementById('autoarm-right');
 const autoarmUnder = document.getElementById('autoarm-under');
 
-// Module-level so all functions (including startRecording's closures) can reach it.
-let bg = null;
 let currentTab = null;
 
+// Have background.js do something. By message, because in a private window the popup
+// has no direct access to the background page.
+const background = (call, ...args) => browser.runtime.sendMessage({ call, args });
+
 async function init() {
-    bg = await browser.runtime.getBackgroundPage();
     // The tab in the window this popup belongs to. Ask from here, not from the background
     // page: with several windows open, only the popup knows which one it is in.
     [currentTab] = await browser.tabs.query({ active: true, currentWindow: true });
@@ -24,88 +25,63 @@ async function init() {
     // Refresh status while the popup is open - catches arm/disarm via keyboard shortcut.
     setInterval(renderStatus, 750);
 
-    // Open the host setup page when the user clicks any ? badge in the status detail.
-    statusDetail.addEventListener('click', (e) => {
-        if (e.target.classList.contains('host-help')) {
-            browser.tabs.create({ url: browser.runtime.getURL('help.html') });
-        }
-    });
-
     await refreshShortcut();
     shortcutRow.addEventListener('click', startRecording);
     await refreshAutoArm();
 }
 
+let shown = null; // what the popup shows, to leave it alone while nothing changes
+
 async function renderStatus() {
-    const { armedTabId, arming, portConnected, lastDisarmReason, lastDisarmedTabId } = bg.getState();
+    const state = await background('getState');
+    const { armedTabId, arming, pageBlocked, host, lastDisarmReason, lastDisarmedTabId } = state;
 
     let armedTab = null;
     if (armedTabId !== null) {
         try { armedTab = await browser.tabs.get(armedTabId); } catch (_) {}
     }
 
-    const onThisTab  = currentTab && armedTabId === currentTab.id;
-    const onOtherTab = armedTabId !== null && !onThisTab;
+    const now = JSON.stringify([state, domain(armedTab)]);
+    if (now === shown) return;
+    shown = now;
+
+    const onThisTab = currentTab && armedTabId === currentTab.id;
+    const other     = onThisTab ? '' : ' (other tab)';
 
     if (armedTabId === null) {
-        // ── Disarmed ─────────────────────────────────────────────
-        setDot('disarmed');
-        statusLabel.textContent  = 'Disarmed';
         const onDisarmedTab = currentTab && currentTab.id === lastDisarmedTabId;
-        statusDetail.textContent = (onDisarmedTab && lastDisarmReason) || 'No tab is currently armed.';
-        setBtn('arm', 'Arm this tab', async () => {
-            if (currentTab) await bg.armByUser(currentTab.id);
-            window.close();
-        });
-
-    } else if (onThisTab && arming) {
-        // ── Arming - this tab, page still loading ─────────────────
-        setDot('disarmed');
-        statusLabel.textContent = 'Arming…';
-        statusDetail.innerHTML  = domain(armedTab) + '<br>Waiting for the page to load.';
-        setBtn('disarm', 'Cancel', () => {
-            bg.disarm(armedTabId, 'Arming was cancelled.', true);
-            window.close();
-        });
-
-    } else if (onThisTab && portConnected) {
-        // ── Armed - this tab, host OK ─────────────────────────────
-        setDot('armed');
-        statusLabel.textContent = 'Armed';
-        statusDetail.innerHTML  = domain(armedTab) + '<br>Host: connected <span class="host-help">?</span>';
-        setBtn('disarm', 'Disarm', () => {
-            bg.disarm(armedTabId, 'Tab has been disarmed.', true);
-            window.close();
-        });
-
-    } else if (onThisTab && !portConnected) {
-        // ── Armed - this tab, host disconnected ──────────────────
-        setDot('error');
-        statusLabel.textContent = 'Armed - host disconnected';
-        statusDetail.innerHTML  = domain(armedTab) +
-            '<br>Host: not running <span class="host-help">?</span>' +
-            '<br><span style="color:#555;font-size:11px">Press ? for setup instructions.</span>';
-        setBtn('reconnect', 'Reconnect', () => {
-            bg.reconnect();
-            window.close();
-        });
-
-    } else if (onOtherTab) {
-        // ── Armed - different tab ─────────────────────────────────
-        setDot(arming ? 'disarmed' : portConnected ? 'armed' : 'error');
-        statusLabel.textContent = arming ? 'Arming… (other tab)' : 'Armed (other tab)';
-        statusDetail.innerHTML  = domain(armedTab) +
-            (arming
-                ? '<br>Waiting for the page to load.'
-                : portConnected
-                ? '<br>Host: connected <span class="host-help">?</span>'
-                : '<br>Host: not running <span class="host-help">?</span>' +
-                  '<br><span style="color:#555;font-size:11px">Press ? for setup instructions.</span>');
-        setBtn('switch', 'Arm this tab instead', async () => {
-            if (currentTab) await bg.armByUser(currentTab.id);
-            window.close();
-        });
+        setStatus('disarmed', 'Disarmed', (onDisarmedTab && lastDisarmReason) || 'No tab is currently armed.');
+        setBtn('arm', 'Arm this tab', armThisTab);
+        return;
     }
+
+    if (arming) {
+        // The page is still loading.
+        setStatus('disarmed', 'Arming…' + other, domain(armedTab), 'Waiting for the page to load.');
+    } else if (host === 'off') {
+        setStatus('error', onThisTab ? 'Armed - host disconnected' : 'Armed' + other,
+                  domain(armedTab), hostLine('not running'), hint('Press ? for setup instructions.'));
+    } else if (pageBlocked) {
+        setStatus('error', 'Armed' + other,
+                  domain(armedTab), 'FetchGate cannot work on this page.', hint('Requests fail until the tab leaves it.'));
+    } else {
+        setStatus(host === 'on' ? 'armed' : 'disarmed', 'Armed' + other,
+                  domain(armedTab), hostLine(host === 'on' ? 'connected' : 'starting…'));
+    }
+
+    if (!onThisTab) {
+        setBtn('switch', 'Arm this tab instead', armThisTab);
+    } else if (arming) {
+        setBtn('disarm', 'Cancel', () => background('disarm', armedTabId, 'Arming was cancelled.', true));
+    } else if (host === 'off') {
+        setBtn('reconnect', 'Reconnect', () => background('reconnect'));
+    } else {
+        setBtn('disarm', 'Disarm', () => background('disarm', armedTabId, 'Tab has been disarmed.', true));
+    }
+}
+
+async function armThisTab() {
+    if (currentTab) await background('armByUser', currentTab.id);
 }
 
 async function refreshShortcut() {
@@ -165,7 +141,7 @@ function startRecording() {
                 if (actual === shortcut) {
                     stop();
                     shortcutVal.className = 'success';
-                    bg.startShortcutVerification(shortcut);
+                    background('startShortcutVerification', shortcut);
                     setTimeout(() => window.close(), 800);
                 } else {
                     resume();
@@ -234,13 +210,11 @@ function eventToShortcut(e) {
     };
 
     let main = special[e.key];
-    if (!main) {
-        if (e.key.length === 1 && /[a-zA-Z0-9]/.test(e.key)) {
-            main = e.key.toUpperCase();
-        } else {
-            return null;
-        }
-    }
+    if (!main && /^[a-zA-Z0-9]$/.test(e.key)) main = e.key.toUpperCase();
+    // With Shift, or on a keyboard that is not English, the key gives another character:
+    // "!" or "ě" instead of a digit. Shortcuts go by what is printed on an English one.
+    if (!main) main = /^(?:Key|Digit)([A-Z0-9])$|^(Comma|Period)$/.exec(e.code)?.slice(1).find(Boolean);
+    if (!main) return null;
 
     // Firefox requires Ctrl or Alt for letter/number keys (Shift alone is not enough)
     if (!e.ctrlKey && !e.altKey && !/^F\d+$/.test(main)) return null;
@@ -249,30 +223,46 @@ function eventToShortcut(e) {
     return parts.join('+');
 }
 
+// Page titles come from web pages, so everything here is added as text, never as HTML.
 function domain(tab) {
     if (!tab) return ' - ';
     try {
-        // Hostname is always HTML-safe (alphanumeric, dots, hyphens).
-        // tab.title is user-controlled and must be escaped before innerHTML use.
-        return new URL(tab.url).hostname || escHtml(tab.title) || ' - ';
+        return new URL(tab.url).hostname || tab.title || ' - ';
     } catch (_) {
-        return escHtml(tab.title) || ' - ';
+        return tab.title || ' - ';
     }
 }
 
-function escHtml(s) {
-    if (!s) return '';
-    return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+function element(tag, className, text) {
+    const e = document.createElement(tag);
+    e.className = className;
+    e.textContent = text;
+    return e;
 }
 
-function setDot(state) {
-    dot.className = `dot-${state}`;
+function hint(text) { return element('span', 'hint', text); }
+
+function hostLine(state) {
+    const line = element('span', '', `Host: ${state} `);
+    const help = element('button', 'host-help', '?');
+    help.title = 'Setup instructions';
+    help.addEventListener('click', () => browser.tabs.create({ url: browser.runtime.getURL('help.html') }));
+    line.append(help);
+    return line;
 }
 
-function setBtn(style, label, onClick) {
+function setStatus(dotState, label, ...lines) {
+    dot.className = `dot-${dotState}`;
+    statusLabel.textContent = label;
+    statusDetail.textContent = '';
+    lines.forEach((line, i) => statusDetail.append(...(i ? [document.createElement('br')] : []), line));
+}
+
+function setBtn(style, label, action) {
     actionBtn.className = `btn-${style}`;
     actionBtn.textContent = label;
-    actionBtn.onclick = onClick;  // assignment replaces the previous handler on each poll
+    // Wait for the answer before closing: closing at once could cut the message off.
+    actionBtn.onclick = async () => { await action(); window.close(); };
 }
 
 // ── Auto-arm ─────────────────────────────────────────────────────────────────
@@ -287,31 +277,25 @@ async function refreshAutoArm() {
 // the line beneath it, where it has the full popup width. Both containers must
 // be cleared on every render or a stale URL survives under a fresh state.
 function renderAutoArm(url, enabled) {
-    autoarmRight.innerHTML = '';
-    autoarmUnder.innerHTML = '';
+    autoarmRight.textContent = '';
+    autoarmUnder.textContent = '';
     if (!url) {
-        const btn = document.createElement('span');
-        btn.className = 'aa-btn';
-        btn.textContent = 'Set';
-        btn.addEventListener('click', () => startAutoArmEdit(''));
+        const btn = element('button', 'aa-btn', 'Set');
+        // Suggest the site this tab is on. It gets selected, so typing replaces it.
+        btn.addEventListener('click', () => startAutoArmEdit(/^https?:/.test(currentTab?.url) ? new URL(currentTab.url).origin : ''));
         autoarmRight.appendChild(btn);
         return;
     }
 
-    const urlSpan = document.createElement('span');
+    const urlSpan = element('span', '', url);
     urlSpan.id = 'autoarm-url';
-    urlSpan.textContent = url;
     urlSpan.title = url;
 
-    const changeBtn = document.createElement('span');
-    changeBtn.className = 'aa-btn';
-    changeBtn.textContent = '✎';
+    const changeBtn = element('button', 'aa-btn', '✎');
     changeBtn.title = 'Change URL';
     changeBtn.addEventListener('click', () => startAutoArmEdit(url, enabled));
 
-    const toggleBtn = document.createElement('span');
-    toggleBtn.className = enabled ? 'aa-btn on' : 'aa-btn';
-    toggleBtn.textContent = enabled ? 'on' : 'off';
+    const toggleBtn = element('button', enabled ? 'aa-btn on' : 'aa-btn', enabled ? 'on' : 'off');
     toggleBtn.title = enabled ? 'Auto-arm enabled – click to disable' : 'Auto-arm disabled – click to enable';
     toggleBtn.addEventListener('click', async () => {
         try {
@@ -328,8 +312,8 @@ function renderAutoArm(url, enabled) {
 function startAutoArmEdit(currentUrl, knownEnabled) {
     if (recordingCancel) recordingCancel();
     autoarmEditing = true;
-    autoarmRight.innerHTML = '';
-    autoarmUnder.innerHTML = '';
+    autoarmRight.textContent = '';
+    autoarmUnder.textContent = '';
 
     const input = document.createElement('input');
     input.type = 'text';
@@ -337,9 +321,7 @@ function startAutoArmEdit(currentUrl, knownEnabled) {
     input.value = currentUrl;
     input.placeholder = 'https://…';
 
-    const saveBtn = document.createElement('span');
-    saveBtn.className = 'aa-btn';
-    saveBtn.textContent = '✓';
+    const saveBtn = element('button', 'aa-btn', '✓');
     saveBtn.title = 'Save';
     saveBtn.addEventListener('click', () => commitAutoArm(input.value.trim(), knownEnabled));
 
