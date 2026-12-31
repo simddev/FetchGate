@@ -1,7 +1,10 @@
 import java.io.*;
 import java.net.*;
+import java.nio.channels.Channels;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.List;
 import java.util.concurrent.*;
 
 /**
@@ -15,7 +18,7 @@ import java.util.concurrent.*;
  *
  * Envelope protocol:
  *   NativeHost wraps every outbound request in an envelope:
- *     {"__fg_id":N,"req":"ESCAPED_CALLER_JSON"}
+ *     {"__fg_id":N,"max_reply":BYTES,"req":"ESCAPED_CALLER_JSON"}
  *   background.js echoes __fg_id in the response and parses "req" with JSON.parse()
  *   to validate structure before forwarding to the content script. The host matches
  *   responses by ID (startsWith check) and discards stale replies from timed-out
@@ -53,12 +56,11 @@ public class NativeHostTest {
         });
 
         TestRunner.test("getBoundPort() returns -1 before start()", () -> {
-            PipedOutputStream pout = new PipedOutputStream();
-            PipedInputStream  pin  = new PipedInputStream(pout, 1024);
-            NativeHost host = new NativeHost(pin, pout, 0, 100);
+            Pipe pipe = new Pipe();
+            NativeHost host = new NativeHost(pipe.in, pipe.out, 0, 100);
             Assert.equal(-1, host.getBoundPort());
-            pout.close();
-            pin.close();
+            pipe.out.close();
+            pipe.in.close();
         });
 
         TestRunner.test("stop() terminates the accept loop", () -> {
@@ -77,12 +79,11 @@ public class NativeHostTest {
         });
 
         TestRunner.test("stop() before start() is a no-op (does not throw)", () -> {
-            PipedOutputStream pout = new PipedOutputStream();
-            PipedInputStream  pin  = new PipedInputStream(pout, 1024);
-            NativeHost host = new NativeHost(pin, pout, 0, 100);
+            Pipe pipe = new Pipe();
+            NativeHost host = new NativeHost(pipe.in, pipe.out, 0, 100);
             host.stop();
-            pout.close();
-            pin.close();
+            pipe.out.close();
+            pipe.in.close();
         });
 
         TestRunner.test("stop() is idempotent - calling it twice does not throw", () -> {
@@ -553,9 +554,8 @@ public class NativeHostTest {
                 }
             };
 
-            PipedOutputStream hostOut    = new PipedOutputStream();
-            PipedInputStream  outReader  = new PipedInputStream(hostOut, 65536);
-            NativeHost        host       = new NativeHost(controlled, hostOut, 0, TEST_TIMEOUT_MS);
+            Pipe              fromHost   = new Pipe();
+            NativeHost        host       = new NativeHost(controlled, fromHost.out, 0, TEST_TIMEOUT_MS);
             ExecutorService   exec       = Executors.newCachedThreadPool(r -> {
                 Thread t = new Thread(r); t.setDaemon(true); return t;
             });
@@ -573,7 +573,7 @@ public class NativeHostTest {
                     }
                 });
                 // Consume the forwarded request so the caller isn't blocked on the write side.
-                NativeMessaging.read(outReader);
+                NativeMessaging.read(fromHost.in);
 
                 // Trigger the simulated pipe crash - stdin-reader should offer sentinel.
                 long start = System.currentTimeMillis();
@@ -589,7 +589,7 @@ public class NativeHostTest {
             } finally {
                 host.stop();
                 exec.shutdownNow();
-                try { outReader.close(); } catch (IOException ignored) {}
+                try { fromHost.in.close(); } catch (IOException ignored) {}
             }
         });
 
@@ -853,9 +853,186 @@ public class NativeHostTest {
                 }
             }
         });
+
+        // ── Several callers at once ───────────────────────────────────────────
+
+        TestRunner.test("callers who connect and stay silent do not hold up the others", () -> {
+            // Any web page can make the browser open such connections: <link rel="preconnect">.
+            try (Fixture f = new Fixture()) {
+                List<Socket> silent = new ArrayList<>();
+                try {
+                    for (int i = 0; i < 20; i++) silent.add(new Socket("127.0.0.1", f.host.getBoundPort()));
+                    silent.get(0).getOutputStream().write("{\"url\":\"/half a request".getBytes());
+
+                    Future<String> result = f.sendAsCaller("{\"url\":\"/\"}");
+                    int id = f.readForwardedId();
+                    NativeMessaging.write(f.firefoxResponseWriter, Fixture.tagged("{\"status\":200}", id));
+                    Assert.equal("{\"status\":200}", result.get(2, TimeUnit.SECONDS));
+                } finally {
+                    for (Socket s : silent) s.close();
+                }
+            }
+        });
+
+        TestRunner.test("requests go to Firefox one at a time, first come first served", () -> {
+            try (Fixture f = new Fixture()) {
+                BlockingQueue<String> sent = f.collectRequests();
+                List<Future<String>> results = new ArrayList<>();
+                for (int i = 0; i < 5; i++) {
+                    results.add(f.sendAsCaller("{\"n\":" + i + "}"));
+                    Thread.sleep(50); // so that they come in this order
+                }
+                for (int i = 0; i < 5; i++) {
+                    String envelope = sent.poll(2, TimeUnit.SECONDS);
+                    Assert.equal("{\"n\":" + i + "}", Fixture.extractReqField(envelope));
+                    Thread.sleep(50);
+                    Assert.isTrue(sent.isEmpty(), "the next request was sent before this one was answered");
+                    String answer = "{\"answer\":" + i + "}";
+                    NativeMessaging.write(f.firefoxResponseWriter, Fixture.tagged(answer, Fixture.extractFgId(envelope)));
+                    Assert.equal(answer, results.get(i).get(2, TimeUnit.SECONDS));
+                }
+            }
+        });
+
+        TestRunner.test("Firefox goes away: every caller in the line gets an error at once", () -> {
+            try (Fixture f = new Fixture()) {
+                List<Future<String>> results = new ArrayList<>();
+                for (int i = 0; i < 4; i++) results.add(f.sendAsCaller("{\"n\":" + i + "}"));
+                f.readForwardedId();
+                Thread.sleep(50);
+                f.firefoxResponseWriter.close();
+                for (Future<String> result : results) {
+                    Assert.equal("{\"error\":\"connection to Firefox was closed\"}", result.get(TEST_TIMEOUT_MS / 2, TimeUnit.MILLISECONDS));
+                }
+            }
+        });
+
+        // ── Large replies ─────────────────────────────────────────────────────
+
+        TestRunner.test("replies can be much larger than 1 MB, and the extension is told how large", () -> {
+            try (Fixture f = new Fixture()) {
+                Future<String> result = f.sendAsCaller("{\"url\":\"/\"}");
+                String envelope = NativeMessaging.read(f.hostRequestReader);
+                Assert.isTrue(envelope.startsWith("{\"__fg_id\":1,\"max_reply\":33554432,\"req\":\""), envelope);
+
+                // Exactly as large as promised.
+                String start = "{\"__fg_id\":1,\"body\":\"", end = "\"}";
+                String body = "x".repeat(NativeMessaging.MAX_REPLY_BYTES - start.length() - end.length());
+                f.sendRaw(start + body + end);
+                Assert.isTrue(("{\"body\":\"" + body + end).equals(result.get(10, TimeUnit.SECONDS)), "the reply was changed");
+            }
+        });
+
+        // ── The real process ──────────────────────────────────────────────────
+
+        TestRunner.test("the process ends with Firefox, but not before the callers have been told", () -> {
+            // The callers' threads do not keep the process alive. It has to wait for them,
+            // but not for ever: here one of them never reads its reply.
+            int port;
+            try (ServerSocket s = new ServerSocket(0)) { port = s.getLocalPort(); }
+            Process host = startHost("FETCHGATE_TCP_PORT", "" + port);
+            ExecutorService exec = Executors.newVirtualThreadPerTaskExecutor();
+            try (Socket stuck = connect(port)) {
+                stuck.getOutputStream().write("{\"n\":0}\n".getBytes());
+                int id = Fixture.extractFgId(NativeMessaging.read(host.getInputStream()));
+                byte[] big = ("{\"__fg_id\":" + id + ",\"body\":\"" + "x".repeat(20_000_000) + "\"}").getBytes();
+                host.getOutputStream().write(java.nio.ByteBuffer.allocate(4).order(java.nio.ByteOrder.LITTLE_ENDIAN).putInt(big.length).array());
+                host.getOutputStream().write(big);
+                host.getOutputStream().flush();
+
+                List<Future<String>> waiting = new ArrayList<>();
+                for (int i = 1; i <= 5; i++) {
+                    waiting.add(exec.submit(() -> {
+                        try (Socket s = connect(port)) {
+                            s.getOutputStream().write("{\"n\":1}\n".getBytes());
+                            return new BufferedReader(new InputStreamReader(s.getInputStream())).readLine();
+                        }
+                    }));
+                }
+                NativeMessaging.read(host.getInputStream()); // the stuck caller does not hold up the next one
+                Thread.sleep(100);
+                host.getOutputStream().close();
+                for (Future<String> reply : waiting) {
+                    Assert.equal("{\"error\":\"connection to Firefox was closed\"}", reply.get(2, TimeUnit.SECONDS));
+                }
+                Assert.isTrue(host.waitFor(3, TimeUnit.SECONDS), "the process is still running");
+            } finally {
+                host.destroyForcibly();
+                exec.shutdownNow();
+            }
+        });
+
+        TestRunner.test("a setting that makes no sense, or a port in use, ends the process with a clear message", () -> {
+            try (ServerSocket taken = new ServerSocket(0, 50, InetAddress.getLoopbackAddress())) {
+                String port = "" + taken.getLocalPort();
+                for (String[] c : new String[][] {
+                        {"FETCHGATE_TCP_PORT", "99999", "FETCHGATE_TCP_PORT must be a number above 0 and up to 65535, not '99999'"},
+                        {"FETCHGATE_TIMEOUT", "0", "FETCHGATE_TIMEOUT must be a number above 0 and up to 86400, not '0'"},
+                        {"FETCHGATE_TCP_PORT", port, "port " + port + ": Address already in use"}}) {
+                    Process host = startHost(c[0], c[1]);
+                    Assert.isTrue(host.waitFor(5, TimeUnit.SECONDS), "still running with " + c[0] + "=" + c[1]);
+                    String output = new String(host.getErrorStream().readAllBytes());
+                    Assert.equal(1, host.exitValue());
+                    Assert.contains(output, "Cannot start: " + c[2]);
+                    Assert.isTrue(!output.contains("\tat "), "no stack trace: " + output);
+                }
+            }
+        });
+
+        TestRunner.test("settings: numbers are taken, nothing means the default, nonsense is refused", () -> {
+            Assert.isTrue(NativeHost.setting("X", null, 30, 100) == 30, "not set");
+            Assert.isTrue(NativeHost.setting("X", "", 30, 100) == 30, "empty");
+            Assert.isTrue(NativeHost.setting("X", "0.5", 30, 100) == 0.5, "a fraction");
+            Assert.isTrue(NativeHost.setting("X", "100", 30, 100) == 100, "the maximum");
+            for (String bad : new String[] {"0", "-1", "100.1", "abc", "NaN", "Infinity", "1e12"}) {
+                try {
+                    NativeHost.setting("X", bad, 30, 100);
+                } catch (IllegalArgumentException e) {
+                    Assert.equal("X must be a number above 0 and up to 100, not '" + bad + "'", e.getMessage());
+                    continue;
+                }
+                throw new AssertionError("accepted " + bad);
+            }
+        });
+    }
+
+    /** Start the host as a process of its own, the way Firefox does. */
+    private static Process startHost(String variable, String value) throws IOException {
+        ProcessBuilder pb = new ProcessBuilder(System.getProperty("java.home") + "/bin/java",
+                "-cp", System.getProperty("java.class.path"), "Main");
+        pb.environment().put(variable, value);
+        return pb.start();
+    }
+
+    /** Connect to a host that may still be starting. */
+    private static Socket connect(int port) throws Exception {
+        for (int i = 0; ; i++) {
+            try {
+                return new Socket("127.0.0.1", port);
+            } catch (ConnectException e) {
+                if (i == 100) throw e;
+                Thread.sleep(50);
+            }
+        }
     }
 
     // ── Fixture ───────────────────────────────────────────────────────────────
+
+    /**
+     * A pipe of the operating system, like the two that connect Firefox and the host.
+     * Java's own PipedInputStream reports "Write end dead" as soon as the thread that
+     * wrote last has ended, which is normal here: every caller has a thread of its own.
+     */
+    static class Pipe {
+        final InputStream  in;
+        final OutputStream out;
+
+        Pipe() throws IOException {
+            java.nio.channels.Pipe pipe = java.nio.channels.Pipe.open();
+            in  = Channels.newInputStream(pipe.source());
+            out = Channels.newOutputStream(pipe.sink());
+        }
+    }
 
     /**
      * Wires up a NativeHost with two pairs of in-process pipes:
@@ -871,26 +1048,22 @@ public class NativeHostTest {
      */
     static class Fixture implements AutoCloseable {
 
-        final PipedOutputStream firefoxResponseWriter;
-        final PipedInputStream  hostRequestReader;
-        final NativeHost        host;
+        final OutputStream firefoxResponseWriter;
+        final InputStream  hostRequestReader;
+        final NativeHost   host;
 
-        private final PipedInputStream  firefoxResponseReader;
-        private final PipedOutputStream hostRequestWriter;
-        private final ExecutorService   executor = Executors.newCachedThreadPool(r -> {
+        private final ExecutorService executor = Executors.newCachedThreadPool(r -> {
             Thread t = new Thread(r);
             t.setDaemon(true);
             return t;
         });
 
         Fixture() throws Exception {
-            firefoxResponseWriter = new PipedOutputStream();
-            firefoxResponseReader = new PipedInputStream(firefoxResponseWriter, 65536);
+            Pipe toHost = new Pipe(), fromHost = new Pipe();
+            firefoxResponseWriter = toHost.out;
+            hostRequestReader     = fromHost.in;
 
-            hostRequestWriter = new PipedOutputStream();
-            hostRequestReader = new PipedInputStream(hostRequestWriter, 65536);
-
-            host = new NativeHost(firefoxResponseReader, hostRequestWriter, 0, TEST_TIMEOUT_MS);
+            host = new NativeHost(toHost.in, fromHost.out, 0, TEST_TIMEOUT_MS);
             executor.submit(() -> { host.start(); return null; });
             awaitReady();
         }
@@ -904,6 +1077,25 @@ public class NativeHostTest {
                     return in.readLine();
                 }
             });
+        }
+
+        /** Everything the host sends to Firefox from now on. */
+        BlockingQueue<String> collectRequests() {
+            BlockingQueue<String> sent = new LinkedBlockingQueue<>();
+            executor.submit(() -> {
+                String message;
+                while ((message = NativeMessaging.read(hostRequestReader)) != null) sent.put(message);
+                return null;
+            });
+            return sent;
+        }
+
+        /** Send a message as Firefox. NativeMessaging.write() is for the host, and stops at 1 MB. */
+        void sendRaw(String json) throws IOException {
+            byte[] payload = json.getBytes("UTF-8");
+            firefoxResponseWriter.write(java.nio.ByteBuffer.allocate(4)
+                    .order(java.nio.ByteOrder.LITTLE_ENDIAN).putInt(payload.length).array());
+            firefoxResponseWriter.write(payload);
         }
 
         /**
@@ -942,7 +1134,7 @@ public class NativeHostTest {
 
         /**
          * Decode the "req" string field from a forwarded envelope.
-         * The envelope looks like: {"__fg_id":N,"req":"ESCAPED_JSON"}
+         * The envelope looks like: {"__fg_id":N,"max_reply":BYTES,"req":"ESCAPED_JSON"}
          * Returns the original caller JSON string.
          */
         static String extractReqField(String envelope) {

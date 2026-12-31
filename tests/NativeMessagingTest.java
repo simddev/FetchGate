@@ -126,16 +126,15 @@ public class NativeMessagingTest {
                     "expected null for malformed header with negative length");
         });
 
-        TestRunner.test("read: length header exceeding 1 MB cap returns null, does not allocate", () -> {
-            // A length in the range (MAX_MESSAGE_BYTES, Integer.MAX_VALUE] is positive in Java
-            // but violates Firefox's 1 MB hard cap. Without this guard, readNBytes() would
-            // attempt to allocate and block on hundreds of MB - potentially causing OOM.
-            // 1_048_577 = MAX_MESSAGE_BYTES + 1, little-endian: 0x01 0x00 0x10 0x00
-            ByteArrayOutputStream buf = new ByteArrayOutputStream();
-            buf.write(new byte[]{0x01, 0x00, 0x10, 0x00}); // 1_048_577 in little-endian
-            buf.write(new byte[]{1, 2, 3}); // some junk payload bytes
-            Assert.isNull(NativeMessaging.read(new ByteArrayInputStream(buf.toByteArray())),
-                    "expected null for length header exceeding 1 MB cap");
+        TestRunner.test("read: length header exceeding the 32 MB cap returns null, does not allocate", () -> {
+            // The extension never sends more. Without this guard, stray text on the stream
+            // would be taken for a length, and readNBytes() would try to read that much.
+            // 33_554_433 = MAX_REPLY_BYTES + 1, little-endian: 0x01 0x00 0x00 0x02
+            byte[] header = {0x01, 0x00, 0x00, 0x02};
+            InputStream in = new SequenceInputStream(new ByteArrayInputStream(header), InputStream.nullInputStream());
+            Assert.isNull(NativeMessaging.read(in), "expected null for a length above the cap");
+            in = new SequenceInputStream(new ByteArrayInputStream(header), new ByteArrayInputStream(new byte[33_554_433]));
+            Assert.isNull(NativeMessaging.read(in), "even if that much data is there");
         });
 
         // ── Byte order and size encoding ──────────────────────────────────────

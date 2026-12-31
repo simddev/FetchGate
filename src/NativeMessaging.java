@@ -11,16 +11,19 @@ import java.nio.charset.StandardCharsets;
  *   [ 4 bytes, little-endian uint32: payload length ] [ N bytes: UTF-8 JSON ]
  *
  * This is the complete wire format - there is no envelope, header, or
- * session layer beyond the length prefix. Firefox enforces a hard 1 MB
- * cap on individual message size.
+ * session layer beyond the length prefix. Firefox accepts at most 1 MB per
+ * message from the host. In the other direction it allows up to 4 GB.
  *
  * References:
  *   https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/Native_messaging
  */
 public class NativeMessaging {
 
-    /** Firefox's hard per-message size cap. */
+    /** Firefox's hard size cap for messages from the host. */
     static final int MAX_MESSAGE_BYTES = 1_048_576; // 1 MB
+
+    /** The largest message this host accepts from Firefox. The extension keeps to it. */
+    static final int MAX_REPLY_BYTES = 33_554_432; // 32 MB
 
     /**
      * Read one message from the given stream.
@@ -32,7 +35,7 @@ public class NativeMessaging {
 
         int len = ByteBuffer.wrap(lenBuf).order(ByteOrder.LITTLE_ENDIAN).getInt();
         if (len < 0) return null;              // malformed: uint32 > 2^31 appears negative in Java
-        if (len > MAX_MESSAGE_BYTES) return null; // malformed: exceeds Firefox's 1 MB hard cap
+        if (len > MAX_REPLY_BYTES) return null; // malformed: more than the extension ever sends
         byte[] payload = in.readNBytes(len);
         if (payload.length < len) return null;  // EOF mid-payload (truncated stream)
         return new String(payload, StandardCharsets.UTF_8);

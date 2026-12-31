@@ -1,4 +1,5 @@
 import java.io.OutputStream;
+import java.net.BindException;
 
 public class Main {
 
@@ -11,6 +12,12 @@ public class Main {
         // elsewhere in the code cannot corrupt the binary Native Messaging stream.
         System.setOut(System.err);
 
-        new NativeHost(System.in, nativeOut).start();
+        try {
+            new NativeHost(System.in, nativeOut).start();
+        } catch (IllegalArgumentException | BindException e) {
+            // Mistakes in the setup, not in the code: a stack trace would only hide the message.
+            System.err.println("[FetchGate] Cannot start: " + e.getMessage());
+            System.exit(1);
+        }
     }
 }

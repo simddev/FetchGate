@@ -3,8 +3,7 @@ import java.net.*;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.concurrent.*;
-import java.util.concurrent.atomic.AtomicInteger;
-import java.util.regex.Pattern;
+import java.util.concurrent.locks.*;
 
 /**
  * Core of the FetchGate native host.
@@ -16,10 +15,14 @@ import java.util.regex.Pattern;
  *
  * Threading model:
  *
- *   Main thread      - accepts TCP connections; handles them one at a time.
- *                      Sequential handling is intentional: only one request is
- *                      in flight to Firefox at any given time. Per-request IDs
- *                      (envelope __fg_id) guard against stale late replies.
+ *   Main thread      - accepts TCP connections and gives each a thread of its own,
+ *                      so that a caller who is connected but silent holds up nobody.
+ *                      Any web page can make the browser open such connections.
+ *
+ *   Caller threads   - read requests and write replies. Only one request is in
+ *                      flight to Firefox at any given time: they take turns, in the
+ *                      order they came. Per-request IDs (envelope __fg_id) guard
+ *                      against stale late replies.
  *
  *   stdin-reader     - daemon thread; reads NM frames from Firefox continuously
  *                      and drops them onto responseQueue.
@@ -40,28 +43,45 @@ public class NativeHost {
     private final int          timeoutMs;
 
     // Sentinel value placed in responseQueue by the stdin-reader when Firefox disconnects.
-    // Allows handleCaller to return an immediate error instead of waiting for the full timeout.
+    // Lets ask() fail immediately instead of waiting for the full timeout.
     static final String SHUTDOWN_SENTINEL = "\0SHUTDOWN\0";
 
-    // Responses from Firefox land here; polled by the thread handling the current caller.
+    // Held from sending a request to Firefox until its reply is there. Fair: first come,
+    // first served.
+    private final Lock turn = new ReentrantLock(true);
+
+    // Every caller thread holds the read lock while it answers a request, so whoever gets
+    // the write lock knows that all answers are out.
+    private final ReadWriteLock answering = new ReentrantReadWriteLock();
+
+    // Responses from Firefox land here; polled by the thread whose turn it is.
     private final BlockingQueue<String> responseQueue = new LinkedBlockingQueue<>();
 
-    // Monotonically increasing counter. Each outbound request gets a unique ID so the
-    // host can detect and discard stale responses left over from timed-out requests.
-    private final AtomicInteger requestCounter = new AtomicInteger(0);
+    // Counts the requests. Each one gets a unique ID so the host can detect and discard
+    // stale responses left over from timed-out requests. Only used by whose turn it is.
+    private int requestCounter = 0;
 
     // Cleared by stdin-reader when Firefox disconnects (EOF or read error).
-    // handleCaller checks this before clearing the queue and before writing,
-    // to avoid consuming the SHUTDOWN_SENTINEL prematurely on persistent connections.
     private volatile boolean firefoxAlive = true;
 
     // Set once the ServerSocket is bound; lets tests discover the OS-assigned port.
     private volatile int          boundPort    = -1;
     private volatile ServerSocket serverSocket;
 
-    /** Production constructor - uses the fixed port and timeout. */
+    /** Production constructor - default port and timeout, unless the environment says otherwise. */
     public NativeHost(InputStream nativeIn, OutputStream nativeOut) {
-        this(nativeIn, nativeOut, DEFAULT_PORT, DEFAULT_TIMEOUT);
+        this(nativeIn, nativeOut,
+                (int) setting("FETCHGATE_TCP_PORT", System.getenv("FETCHGATE_TCP_PORT"), DEFAULT_PORT, 65535),
+                (int) (1000 * setting("FETCHGATE_TIMEOUT", System.getenv("FETCHGATE_TIMEOUT"), DEFAULT_TIMEOUT / 1000, 86400)));
+    }
+
+    /** The number in an environment variable, or the default if it is not set. */
+    static double setting(String name, String text, double defaultValue, int maximum) {
+        if (text == null || text.isEmpty()) return defaultValue;
+        double value = 0;
+        try { value = Double.parseDouble(text); } catch (NumberFormatException e) { /* refused below */ }
+        if (value > 0 && value <= maximum) return value;
+        throw new IllegalArgumentException(name + " must be a number above 0 and up to " + maximum + ", not '" + text + "'");
     }
 
     /** Test constructor - accepts an arbitrary port (0 = OS-assigned) and timeout. */
@@ -93,25 +113,36 @@ public class NativeHost {
     }
 
     public void start() throws Exception {
-        startStdinReader();
-
-        serverSocket = new ServerSocket(port, 50, InetAddress.getLoopbackAddress());
+        try {
+            serverSocket = new ServerSocket(port, 50, InetAddress.getLoopbackAddress());
+        } catch (BindException e) {
+            throw new BindException("port " + port + ": " + e.getMessage());
+        }
         boundPort = serverSocket.getLocalPort();
         log("TCP server listening on localhost:" + boundPort);
+
+        // Not before the server socket is there: if Firefox is already gone, the reader
+        // closes it, and that ends the loop below.
+        startStdinReader();
 
         ServerSocket ss = serverSocket;
         try (ss) {
             while (true) {
+                Socket client;
                 try {
-                    Socket client = serverSocket.accept();
-                    log("Caller connected: " + client.getRemoteSocketAddress());
-                    handleCaller(client);
+                    client = ss.accept();
                 } catch (SocketException e) {
-                    if (serverSocket.isClosed()) break; // stop() was called
+                    if (ss.isClosed()) break; // stop() was called
                     throw e;
                 }
+                log("Caller connected: " + client.getRemoteSocketAddress());
+                Thread.startVirtualThread(() -> handleCaller(client));
             }
         }
+
+        // The process ends with this thread. Callers who were waiting have just been told
+        // that Firefox is gone; let those answers get out first.
+        if (answering.writeLock().tryLock(1, TimeUnit.SECONDS)) answering.writeLock().unlock();
     }
 
     // -------------------------------------------------------------------------
@@ -146,7 +177,7 @@ public class NativeHost {
     }
 
     // -------------------------------------------------------------------------
-    // Handle one TCP caller: read request → forward to Firefox → wait → reply
+    // Handle one TCP caller: read request → ask Firefox → reply
     // -------------------------------------------------------------------------
 
     private void handleCaller(Socket client) {
@@ -165,16 +196,12 @@ public class NativeHost {
                     break;
                 }
 
-                // Normalise: strip leading/trailing whitespace before any further handling.
-                // buildEnvelope() assumes the JSON starts with '{'; without this strip a request
-                // like " {...}" would produce {"__fg_id":N,{...}} - malformed JSON.
                 request = request.strip();
-                if (request.isBlank()) continue;
+                if (request.isEmpty()) continue;
 
                 // The protocol requires complete JSON objects. Reject anything that doesn't
                 // start with '{' (not an object) or doesn't end with '}' (incomplete/truncated).
-                // buildEnvelope() assumes these invariants; structural validity of the inner
-                // JSON is checked by JavaScript's JSON.parse() in background.js.
+                // Structural validity is checked by JavaScript's JSON.parse() in background.js.
                 //
                 // Security: never read on after a line like this. Any web page can make the
                 // browser send an HTTP request to this port. Its headers are all rejected
@@ -185,80 +212,58 @@ public class NativeHost {
                     break;
                 }
 
-                log("← Caller: " + truncate(request));
-
-                // Fast-fail if Firefox has already disconnected: skip the queue
-                // clear (which would consume the SHUTDOWN_SENTINEL) and return
-                // an error immediately instead of waiting for the full timeout.
-                if (!firefoxAlive) {
-                    log("Firefox already disconnected - returning error to caller");
-                    out.println("{\"error\":\"connection to Firefox was closed\"}");
-                    break;
-                }
-
-                // Assign a unique ID and inject it into the JSON. background.js echoes the
-                // ID back in the response, so the host can verify each reply belongs to the
-                // current request and discard any stale replies from prior timed-out requests.
-                // This closes the race window left by the break-after-timeout approach alone.
-                int reqId  = requestCounter.incrementAndGet();
-                String tagged = buildEnvelope(request, reqId);
-
-                // Forward the tagged request to the extension via Native Messaging.
-                // Catch write failures (oversized request, broken pipe) and return a
-                // proper error JSON to the caller rather than silently closing the socket.
+                answering.readLock().lock();
                 try {
-                    synchronized (nativeOut) {
-                        NativeMessaging.write(nativeOut, tagged);
-                    }
+                    out.println(ask(request));
                 } catch (IOException e) {
-                    log("Failed to forward request: " + e);
-                    out.println("{\"error\":\"failed to forward to extension: " + jsonEscape(e.getMessage()) + "\"}");
-                    break; // can't forward any more requests; close this connection
-                }
-                log("→ Firefox: " + truncate(tagged));
-
-                // Poll for the response that carries the expected __fg_id.
-                // Responses with the wrong ID are stale replies from a prior timed-out
-                // request; discard them and keep waiting within the same timeout budget.
-                // background.js always puts __fg_id first, so startsWith is unambiguous.
-                String idPrefix = "{\"__fg_id\":" + reqId;
-                long   deadline = System.currentTimeMillis() + timeoutMs;
-                String response = null;
-                while (true) {
-                    long remaining = deadline - System.currentTimeMillis();
-                    if (remaining <= 0) break; // timed out
-                    String candidate = responseQueue.poll(remaining, TimeUnit.MILLISECONDS);
-                    if (candidate == null) break; // timed out
-                    if (SHUTDOWN_SENTINEL.equals(candidate)) { response = candidate; break; }
-                    if (candidate.startsWith(idPrefix + ",") || candidate.startsWith(idPrefix + "}")) {
-                        response = candidate; break;
-                    }
-                    log("Discarding stale response (wrong __fg_id): " + truncate(candidate));
-                }
-
-                if (response == null) {
-                    response = "{\"error\":\"timeout: no response from extension after " + timeoutMs + " ms\"}";
-                    log("Timed out waiting for Firefox response");
-                    out.println(response);
-                    // Break: a timed-out request may still produce a late reply from Firefox.
-                    // Closing forces the caller to reconnect; the stale reply will arrive with
-                    // the old reqId and be discarded by the ID check on the next connection.
+                    // Close the connection: after a timeout or a lost connection the caller
+                    // had better start afresh.
+                    log("No answer for the caller: " + e.getMessage());
+                    out.println("{\"error\":\"" + jsonEscape(e.getMessage()) + "\"}");
                     break;
-                } else if (SHUTDOWN_SENTINEL.equals(response)) {
-                    response = "{\"error\":\"connection to Firefox was closed\"}";
-                    log("Firefox disconnected - returning error to caller");
-                    out.println(response);
-                    break;
+                } finally {
+                    answering.readLock().unlock();
                 }
-
-                // Strip the internal __fg_id tracking field before returning to the caller.
-                response = stripFgId(response);
-                log("→ Caller: " + truncate(response));
-                out.println(response);
             }
 
         } catch (Exception e) {
             log("Error handling caller: " + e);
+        }
+    }
+
+    /**
+     * Send one request to Firefox and return its reply. Waits for its turn first.
+     * Throws an IOException with a message for the caller if there is no reply.
+     */
+    private String ask(String request) throws IOException, InterruptedException {
+        turn.lock();
+        try {
+            if (!firefoxAlive) throw new IOException("connection to Firefox was closed");
+
+            // background.js echoes the ID back in the response, so the host can verify that
+            // each reply belongs to the current request and discard any stale ones.
+            int id = ++requestCounter;
+            log("→ Firefox: #" + id + " " + truncate(request));
+            try {
+                NativeMessaging.write(nativeOut, buildEnvelope(request, id));
+            } catch (IOException e) {
+                throw new IOException("failed to forward to extension: " + e.getMessage());
+            }
+
+            // background.js always puts __fg_id first, so startsWith is unambiguous.
+            String prefix = "{\"__fg_id\":" + id;
+            long deadline = System.nanoTime() + timeoutMs * 1_000_000L;
+            while (true) {
+                String reply = responseQueue.poll(deadline - System.nanoTime(), TimeUnit.NANOSECONDS);
+                if (reply == null) throw new IOException("timeout: no response from extension after " + timeoutMs + " ms");
+                if (reply.equals(SHUTDOWN_SENTINEL)) throw new IOException("connection to Firefox was closed");
+                // Return the reply without the ID.
+                if (reply.startsWith(prefix + ",")) return "{" + reply.substring(prefix.length() + 1);
+                if (reply.equals(prefix + "}")) return "{}";
+                log("Discarding stale response (wrong __fg_id): " + truncate(reply));
+            }
+        } finally {
+            turn.unlock();
         }
     }
 
@@ -280,7 +285,7 @@ public class NativeHost {
 
     /**
      * Wrap the caller's raw JSON in a controlled envelope:
-     *   {"__fg_id":N,"req":"ESCAPED_JSON"}
+     *   {"__fg_id":N,"max_reply":BYTES,"req":"ESCAPED_JSON"}
      *
      * The caller's JSON is encoded as a JSON string value. This means
      * background.js receives a well-structured outer object regardless of
@@ -291,9 +296,13 @@ public class NativeHost {
      * host can match responses with a startsWith() check rather than contains().
      * This eliminates the false-positive risk of a nested __fg_id inside the
      * response payload matching the wrong request ID.
+     *
+     * max_reply is for the extension. It sends at most 1 MB to a host that does not say
+     * how much it can take, because hosts up to version 0.3.7 cannot take more.
      */
     private static String buildEnvelope(String requestJson, int id) {
-        return "{\"__fg_id\":" + id + ",\"req\":" + jsonStringEncode(requestJson) + "}";
+        return "{\"__fg_id\":" + id + ",\"max_reply\":" + NativeMessaging.MAX_REPLY_BYTES
+                + ",\"req\":" + jsonStringEncode(requestJson) + "}";
     }
 
     /**
@@ -317,21 +326,6 @@ public class NativeHost {
         }
         sb.append("\"");
         return sb.toString();
-    }
-
-    /**
-     * Remove the __fg_id tracking field injected by this host and echoed by
-     * background.js before forwarding the response to the caller.
-     * background.js places __fg_id first, so a prefix regex suffices.
-     *
-     * Examples:
-     *   {"__fg_id":1,"status":200}  →  {"status":200}
-     *   {"__fg_id":1}               →  {}
-     */
-    private static final Pattern FG_ID_PATTERN = Pattern.compile("\"__fg_id\":\\d+,?");
-
-    private static String stripFgId(String json) {
-        return FG_ID_PATTERN.matcher(json).replaceFirst("");
     }
 
     // -------------------------------------------------------------------------
