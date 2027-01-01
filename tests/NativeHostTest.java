@@ -30,6 +30,9 @@ public class NativeHostTest {
     /** Timeout used for all hosts under test - short enough to keep the suite fast. */
     private static final int TEST_TIMEOUT_MS = 600;
 
+    /** What the host sends to Firefox before anything else: its port is open. */
+    private static final String READY = "{\"__fg_ready\":true}";
+
     public static void run() throws Exception {
         TestRunner.suite("NativeHost");
 
@@ -573,6 +576,7 @@ public class NativeHostTest {
                     }
                 });
                 // Consume the forwarded request so the caller isn't blocked on the write side.
+                Assert.equal(READY, NativeMessaging.read(fromHost.in));
                 NativeMessaging.read(fromHost.in);
 
                 // Trigger the simulated pipe crash - stdin-reader should offer sentinel.
@@ -910,7 +914,7 @@ public class NativeHostTest {
         // ── Large replies ─────────────────────────────────────────────────────
 
         TestRunner.test("replies can be much larger than 1 MB, and the extension is told how large", () -> {
-            try (Fixture f = new Fixture()) {
+            try (Fixture f = new Fixture(10_000)) { // so much data takes its time
                 Future<String> result = f.sendAsCaller("{\"url\":\"/\"}");
                 String envelope = NativeMessaging.read(f.hostRequestReader);
                 Assert.isTrue(envelope.startsWith("{\"__fg_id\":1,\"max_reply\":33554432,\"req\":\""), envelope);
@@ -921,6 +925,36 @@ public class NativeHostTest {
                 f.sendRaw(start + body + end);
                 Assert.isTrue(("{\"body\":\"" + body + end).equals(result.get(10, TimeUnit.SECONDS)), "the reply was changed");
             }
+        });
+
+        // ── Telling Firefox that the host is ready ────────────────────────────
+
+        TestRunner.test("the host says that it is ready when its port is open, and only then", () -> {
+            try (ServerSocket taken = new ServerSocket(0, 50, InetAddress.getLoopbackAddress())) {
+                Process host = startHost("FETCHGATE_TCP_PORT", "" + taken.getLocalPort());
+                Assert.isTrue(host.waitFor(5, TimeUnit.SECONDS), "still running without a port");
+                Assert.equal(0, host.getInputStream().readAllBytes().length);
+            }
+            int port;
+            try (ServerSocket s = new ServerSocket(0)) { port = s.getLocalPort(); }
+            Process host = startHost("FETCHGATE_TCP_PORT", "" + port);
+            try {
+                Assert.equal(READY, NativeMessaging.read(host.getInputStream()));
+                new Socket("127.0.0.1", port).close();
+            } finally {
+                host.destroyForcibly();
+            }
+        });
+
+        TestRunner.test("Firefox is gone before the host is ready: the host ends quietly", () -> {
+            int port;
+            try (ServerSocket s = new ServerSocket(0)) { port = s.getLocalPort(); }
+            Process host = startHost("FETCHGATE_TCP_PORT", "" + port);
+            host.getInputStream().close();
+            host.getOutputStream().close();
+            Assert.isTrue(host.waitFor(5, TimeUnit.SECONDS), "still running");
+            String output = new String(host.getErrorStream().readAllBytes());
+            Assert.isTrue(!output.contains("\tat "), "no stack trace: " + output);
         });
 
         // ── The real process ──────────────────────────────────────────────────
@@ -934,6 +968,7 @@ public class NativeHostTest {
             ExecutorService exec = Executors.newVirtualThreadPerTaskExecutor();
             try (Socket stuck = connect(port)) {
                 stuck.getOutputStream().write("{\"n\":0}\n".getBytes());
+                Assert.equal(READY, NativeMessaging.read(host.getInputStream()));
                 int id = Fixture.extractFgId(NativeMessaging.read(host.getInputStream()));
                 byte[] big = ("{\"__fg_id\":" + id + ",\"body\":\"" + "x".repeat(20_000_000) + "\"}").getBytes();
                 host.getOutputStream().write(java.nio.ByteBuffer.allocate(4).order(java.nio.ByteOrder.LITTLE_ENDIAN).putInt(big.length).array());
@@ -1059,13 +1094,18 @@ public class NativeHostTest {
         });
 
         Fixture() throws Exception {
+            this(TEST_TIMEOUT_MS);
+        }
+
+        Fixture(int timeoutMs) throws Exception {
             Pipe toHost = new Pipe(), fromHost = new Pipe();
             firefoxResponseWriter = toHost.out;
             hostRequestReader     = fromHost.in;
 
-            host = new NativeHost(toHost.in, fromHost.out, 0, TEST_TIMEOUT_MS);
+            host = new NativeHost(toHost.in, fromHost.out, 0, timeoutMs);
             executor.submit(() -> { host.start(); return null; });
             awaitReady();
+            Assert.equal(READY, NativeMessaging.read(hostRequestReader));
         }
 
         Future<String> sendAsCaller(String requestJson) {

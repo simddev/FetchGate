@@ -125,6 +125,9 @@ public class NativeHost {
         // closes it, and that ends the loop below.
         startStdinReader();
 
+        // Now the badge can show ON.
+        NativeMessaging.write(nativeOut, "{\"__fg_ready\":true}");
+
         ServerSocket ss = serverSocket;
         try (ss) {
             while (true) {
