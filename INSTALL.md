@@ -4,7 +4,7 @@
 
 The extension is the same regardless of which host you use. Install it first.
 
-Download **[fetchgate-0.3.8.xpi](https://github.com/simddev/FetchGate/releases/latest)**
+Download **[fetchgate-0.3.9.xpi](https://github.com/simddev/FetchGate/releases/latest)**
 from the Releases page, then install it using either method:
 
 - **Drag and drop:** drag the `.xpi` file into any Firefox or LibreWolf window
@@ -292,10 +292,10 @@ resp = fg.fetch({"js": "return document.title"})
 print(resp["result"])
 ```
 
-> **Do not write to the real stdout.** It is the script's connection to Firefox.
-> `FetchGate()` therefore redirects `print()` to stderr, which Firefox shows in
-> the Browser Console (Ctrl+Shift+J). `sys.__stdout__` is still the real one:
-> anything written there breaks the connection. Save your results to a file:
+> **Create `FetchGate()` before anything else.** Firefox talks to the script through
+> stdin and stdout, and `FetchGate()` takes both for itself. From then on, whatever
+> your script or a program started by it prints goes to stderr, which Firefox shows
+> in the Browser Console (Ctrl+Shift+J). Save your results to a file:
 >
 > ```python
 > with open("/home/you/result.txt", "w", encoding="utf-8") as f:
@@ -387,8 +387,8 @@ extension if you installed it from Firefox Add-ons, but not of the host:
    another folder, replace them.
 3. Disarm the tab and arm it again. This starts the new host.
 
-An old host works with a new extension and the other way round, but replies are then
-limited to 1 MB.
+An old host works with a new extension and the other way round. But replies are limited
+to 1 MB if one of the two is older than version 0.3.8.
 
 ---
 
@@ -400,10 +400,12 @@ Firefox could not start the host. Check that:
 - `~/.mozilla/native-messaging-hosts/fetchgate.json` exists
 - The `"path"` in that file is an absolute path to an existing file
 - That file is executable (`chmod +x`)
+- Firefox is not the Flatpak or Snap version: these run in a sandbox and may not be able
+  to start a host
 
 **A notification says "Host Quit", or the badge shows ERR right after arming:**
 
-Firefox started the host, but it ended at once. Check that:
+Firefox started the host, but it ended right away. Check that:
 - No tab is armed in another browser - only one host can have the port
 - Java host: `out/` exists and contains `.class` files (run
   `javac -d out src/*.java`), and the path in `fetchgate.sh` is correct

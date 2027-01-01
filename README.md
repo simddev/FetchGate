@@ -158,6 +158,9 @@ same envelope - only the contents of `req` differ (`{"url":...}` vs `{"js":...}`
 A host that leaves out `max_reply` gets replies of up to 1 MB, because the hosts up
 to version 0.3.7 drop the connection at anything bigger.
 
+**Ready message:** the Java host and the Python TCP host send `{"__fg_ready": true}`
+once, as soon as their port is open. That is when the badge changes to **ON**.
+
 **Extension permissions:**
 - `nativeMessaging` - required to call `browser.runtime.connectNative()`.
 - `activeTab` - grants script-injection rights on the tab the user just
@@ -170,8 +173,8 @@ to version 0.3.7 drop the connection at anything bigger.
   its site (auto-arm) and to find the armed tab again after a restart.
 - `notifications` - sends desktop notifications when a tab is armed or
   disarmed, and when the native host process disconnects unexpectedly.
-- `storage` - keeps the auto-arm setting and which tab is armed (its ID, site and
-  address), so that neither an update of the extension nor a restart of the browser
+- `storage` - keeps the auto-arm setting and which tab is armed (its ID, site, address
+  and container), so that neither an update of the extension nor a restart of the browser
   loses the armed tab, see [After a restart](#after-a-restart). The site and address
   of a tab in a private window are not saved.
 
@@ -198,17 +201,22 @@ Run a `fetch()` call inside the tab and return the full HTTP response.
 | `url` | yes | Absolute URL, or relative to the page in the tab |
 | `method` | no | HTTP method - defaults to `GET` |
 | `headers` | no | Object of additional request headers |
-| `body` | no | Request body string (for POST, PUT, etc.) |
+| `body` | no | Request body (for POST, PUT, etc.). Has to be a string: convert objects to JSON text first |
 | `credentials` | no | `"same-origin"` (default), `"include"`, or `"omit"` |
 
 Response:
 
 ```json
-{ "status": 200, "statusText": "OK", "headers": {"content-type": "application/json"}, "body": "..." }
+{ "status": 200, "statusText": "OK", "url": "https://example.com/api/v2/user/profile", "redirected": false,
+  "headers": {"content-type": "application/json"}, "body": "..." }
 ```
 
-`body` is always a string - parse it according to `content-type`. For binary files
-see [Known limitations](#known-limitations).
+- `body` is always a string - parse it according to `content-type`. For binary files
+  see [Known limitations](#known-limitations).
+- `redirected` is `true` if the site has sent the request on to another address, for
+  example to its login page. `url` is the address that answered in the end.
+- Answers to `GET` are up to date. The browser asks the server before it uses anything
+  from its cache.
 
 ### JS mode
 
@@ -241,14 +249,47 @@ through `window.wrappedJSObject` to reach them:
 { "js": "return window.wrappedJSObject.__PRELOADED_STATE__;" }
 ```
 
+**Good to know:**
+
+- Addresses relative to the page, such as `/api/orders`, work in `fetch()`. Everything
+  else, `new Request()` and `XMLHttpRequest` for example, needs the full address:
+  `location.origin + '/api/orders'`.
+- As in any page, `fetch()` may answer a `GET` from the browser's cache. Use
+  `fetch(url, {cache: 'no-store'})` if you need the latest version.
+- While the tab is in the background, the browser runs timers (`setTimeout`) only once
+  per second.
+
+### What the site sees
+
+Requests inherit the cookies of the page. Those that change something on the page's own
+site (`POST`, `PUT`, `PATCH`, `DELETE`) also have its `Origin` and `Referer`, because many
+sites refuse them without. All other requests have neither.
+
+If a site answers such a request with a redirect to *another* site, the browser does not
+let the page follow it. You then get a `NetworkError`, although the request has arrived.
+
+JS mode offers two more functions for special cases:
+
+- `window.fetch()` follows redirects to other sites, but never sends `Origin` or `Referer`.
+  It needs the full address.
+- `content.fetch()` does exactly what `fetch()` does in the page's own scripts. The rules
+  for web pages apply: the page's security policy, and the cross-origin rules (CORS).
+
 ### Errors
 
-Errors are returned as `{ "error": "..." }` in both modes rather than thrown. Some
-come from the browser or from your own code. These come from FetchGate:
+Errors are returned as `{ "error": "..." }` in both modes rather than thrown. In JS mode
+`line` tells you which line of your code the error comes from, if the browser knows it:
+
+```json
+{ "error": "can't access property \"textContent\", document.querySelector(...) is null", "line": 3 }
+```
+
+Some errors come from the browser or from your own code. These come from FetchGate:
 
 | Error | What happened | Did the request run? |
 |---|---|---|
 | `invalid request ...`, `Malformed request ...`, `missing 'url'` | The request is not a complete JSON object, or it has neither `js` nor `url` | No |
+| `'body' must be a string ...` | It is an object or an array. Convert it to JSON text first | No |
 | `Request too large (exceeds 1 MB)` | Only replies may be bigger than 1 MB | No |
 | `no tab is armed` | The armed tab went to one of the browser's own pages, which disarms it | No |
 | `the tab was disarmed before the request could run` | You disarmed or closed it, or armed another one, while the request was waiting for the page | No |
@@ -258,16 +299,23 @@ come from the browser or from your own code. These come from FetchGate:
 | `the tab navigated away before the request finished` | The page was left or reloaded, or it crashed | Perhaps |
 | `timeout: no response from extension ...` | No answer within 30 seconds | Perhaps, and it may still be running |
 | `no response from content script` | The page went away without an answer | Perhaps |
-| `result could not be serialized: ...` | The code returned something that has no JSON form, such as a function | Yes |
+| `result could not be serialized: ...` | The code returned something that has no JSON form, such as an element of the page instead of its text, or a response without `await r.json()` | Yes |
 | `response too large (...)` | The reply is over 32 MB, or over 1 MB with a host from version 0.3.7 or older | Yes |
 
 If you disarm the tab or quit the browser while a request is running, the host
 answers with an error about the lost connection. That request may have run as well.
 
+`NetworkError when attempting to fetch resource` comes from the browser: it could not
+reach the site, or the connection broke, or the page may not follow a redirect (see
+[What the site sees](#what-the-site-sees)). The request may have arrived all the same, so
+check before you repeat something like an order.
+
 ## Requirements
 
 - GNU/Linux
-- Firefox (including ESR), Firefox Developer Edition, Firefox Nightly, or LibreWolf
+- Firefox (including ESR), Firefox Developer Edition, Firefox Nightly, or LibreWolf.
+  The Flatpak and Snap versions run in a sandbox and may not be able to start a host.
+  FetchGate has not been tested with them
 - **Java host:** JDK 21+, **or Docker** (no JDK needed - the image compiles and runs the host)
 - **Python TCP host:** Python 3.6+
 - **Python embedded host:** Python 3.6+
@@ -278,7 +326,7 @@ Full step-by-step instructions for all hosts are in **[INSTALL.md](INSTALL.md)**
 
 ### Step 1 - Install the extension
 
-Download **[fetchgate-0.3.8.xpi](https://github.com/simddev/FetchGate/releases/latest)** from the Releases page, then install it in Firefox or LibreWolf using either method:
+Download **[fetchgate-0.3.9.xpi](https://github.com/simddev/FetchGate/releases/latest)** from the Releases page, then install it in Firefox or LibreWolf using either method:
 
 - **Drag and drop:** drag the `.xpi` file into any browser window and click **Add** when prompted.
 - **From the Add-ons Manager:** open `about:addons`, click the gear icon ⚙ → **Install Add-on From File**, and select the `.xpi`.
@@ -351,6 +399,10 @@ The browser does not let extensions work on some pages: its own pages
 Firefox, some Mozilla sites such as addons.mozilla.org. FetchGate tells you when
 you pick one, and the tab that was armed before stays armed.
 
+Mozilla can also keep extensions away from other sites. If FetchGate refuses an ordinary
+web page for no obvious reason, open `about:addons`, click **FetchGate** and set **Run on
+sites with restrictions** to **Allow**.
+
 If the armed tab itself goes to such a page, the badge shows **ERR** and requests
 fail until the tab leaves the page again. You do not have to arm it again. Only the
 browser's own pages and local files disarm the tab.
@@ -389,16 +441,21 @@ restored when the browser starts.
 ### After a restart
 
 If a tab is armed when you quit the browser, or when it crashes, the same tab is
-armed again at the next start. For this, the browser has to open its old tabs by
-itself: **Settings → Home and startup → Open previous windows and tabs** (under
-**General** in older versions). You do not have to click on the tab first: FetchGate
-has its page loaded in the background. If you do not want this, disarm the tab before
-you quit.
+armed again at the next start. For this, the browser has to open the tab by itself.
+Either of these makes it do so:
 
-FetchGate looks for a tab on the same site and, if there are several, on the same
-page. If it cannot tell which one it was, it arms none of them, and a notification
-asks you to do it. The same goes for a tab in a private window, because FetchGate
-does not save where such a tab is.
+- Pin the tab: right-click it and choose **Pin Tab**. The browser always brings back
+  pinned tabs.
+- Have all tabs reopened: **Settings → Home and startup → Open previous windows and
+  tabs** (under **General** in older versions).
+
+You do not have to click on the tab first: FetchGate has its page loaded in the
+background. If you do not want this, disarm the tab before you quit.
+
+FetchGate looks for a tab on the same site and in the same container and, if there are
+several, on the same page. If it cannot tell which one it was, it arms none of them, and
+a notification asks you to do it. The same goes for a tab in a private window, because
+FetchGate does not save where such a tab is.
 
 If the page cannot be loaded, for example because there is no network yet, the tab
 stays armed and the badge shows **ERR**. Reload the page once the network is there.
@@ -459,8 +516,8 @@ from fetchgate import FetchGate  # fetchgate.py has to be in the same folder
 
 fg = FetchGate()
 
-# Save results to a file. The real stdout is the connection to Firefox: print() is
-# redirected to stderr, but writing to sys.__stdout__ breaks the connection.
+# Save results to a file. What you print goes to the Browser Console, because Firefox
+# talks to the script through stdin and stdout.
 resp = fg.fetch({"method": "GET", "url": "/api/data"})
 if "error" not in resp:
     with open("/home/you/data.json", "w", encoding="utf-8") as f:
@@ -483,7 +540,7 @@ To run the script again, open the popup and click **Reconnect**, or press **Ctrl
 # Compile Java source
 javac -d out src/*.java
 
-# Run the test suite (73 tests, no external dependencies)
+# Run the test suite (no external dependencies)
 javac -d out src/*.java tests/*.java
 java  -cp out TestRunner
 ```
@@ -491,10 +548,10 @@ java  -cp out TestRunner
 **Python hosts:**
 
 ```bash
-# NM library and example (38 tests, no external dependencies)
+# NM library and example (no external dependencies)
 python3 host_py/test_fetchgate.py
 
-# Python TCP host (31 tests, no external dependencies)
+# Python TCP host (no external dependencies)
 python3 host_py/test_fetchgate_tcp_host.py
 ```
 
@@ -503,7 +560,7 @@ The Python hosts require no compilation. Python 3.6+ is the only requirement.
 **Extension:**
 
 ```bash
-# 57 tests, no external dependencies; only the tests need Node (18+)
+# No external dependencies; only the tests need Node (18+)
 node --test tests/extension.test.mjs
 ```
 
@@ -527,9 +584,13 @@ requests then get an error until you arm a tab again.
 The port also opens without a click of yours when a tab is armed by auto-arm or
 [after a restart](#after-a-restart).
 
-Code sent in JS mode can do whatever the page itself can do, and read other sites as
-described under [Known limitations](#known-limitations). It cannot control FetchGate:
-it cannot arm another tab or change the settings.
+Whoever can send requests can do in the armed tab whatever you can do there. And not only
+on this site: code sent in JS mode can also send the tab to any other one, where it is
+logged in as you as well, and carry on there. So arm a tab only while you trust the
+programs on your machine.
+
+Such code cannot control FetchGate itself: it cannot arm another tab or change the
+settings. Up to version 0.3.8 it could.
 
 **Python embedded host:** there is no TCP port. Only the Python script
 registered in the native messaging manifest can interact with the extension,
@@ -644,8 +705,8 @@ host_py/                Python native hosts
   fetchgate.py          Native Messaging library; import this in your script
   example.py            Working example script to copy and customise (embedded host)
   fetchgate_tcp_host.py Python TCP host - replacement for the Java host, no JDK needed
-  test_fetchgate.py     Python test suite - NM library, example (38 tests, no external framework)
-  test_fetchgate_tcp_host.py  Python test suite - TCP host (31 tests, no external framework)
+  test_fetchgate.py     Python test suite - NM library, example (no external framework)
+  test_fetchgate_tcp_host.py  Python test suite - TCP host (no external framework)
 
 extension/              WebExtension - the same for every host
   manifest.json         MV2 manifest; extension ID: fetchgate@localhost
@@ -659,7 +720,7 @@ tests/                  Java and extension test suites (no external framework)
   Assert.java           Assertion helpers
   NativeMessagingTest.java  NM framing protocol tests
   NativeHostTest.java       TCP↔NM bridge and request lifecycle tests
-  extension.test.mjs        Extension tests - arming, restoring, popup, content script (57 tests)
+  extension.test.mjs        Extension tests - arming, restoring, popup, content script
 
 ARCHITECTURE.md         Project architecture, IPC protocol, build commands, design constraints
 Dockerfile              Multi-stage build for the Java host (no JDK required)

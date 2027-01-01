@@ -70,6 +70,12 @@ Firefox Native Messaging - 4-byte little-endian length header + UTF-8 JSON paylo
 ```
 `__fg_id` is a per-request correlation ID, and always the first field: the Java host recognises its reply by the first characters. `max_reply` is the size of the largest reply the host can take, in bytes. The extension updates itself, a host does not, so it must not send more than 1 MB to a host that does not mention `max_reply`: hosts up to version 0.3.7 drop the connection at that. `req` is the caller's JSON serialised as a string so `background.js` can delegate structural validation to `JSON.parse()`. `background.js` echoes `__fg_id` in every reply so the host can match responses and discard stale ones. Both modes use the same envelope.
 
+**Ready message** (host → extension):
+```json
+{"__fg_ready": true}
+```
+The TCP hosts send it once, when their port is open. The embedded host does not: it has nothing to wait for. Extensions up to version 0.3.8 take it for a broken request and answer with an error that has no ID, which every host discards.
+
 **Design constraint**: Keep the extension code minimal and dumb. Do not put validation or complex logic in JavaScript. Offload all of that to the native host.
 
 ## Message Format
@@ -82,7 +88,7 @@ Request (caller → extension via native host):
 
 Response:
 ```json
-{ "status": 200, "statusText": "OK", "headers": {"content-type": "application/json"}, "body": "..." }
+{ "status": 200, "statusText": "OK", "url": "https://example.com/api/v2/user/profile", "redirected": false, "headers": {"content-type": "application/json"}, "body": "..." }
 ```
 
 ### JS mode
@@ -96,7 +102,7 @@ Response:
 { "result": "..." }
 ```
 
-Strings pass through as-is; all other values are JSON.stringify'd. Errors in both modes are returned as `{ "error": "..." }`.
+Strings pass through as-is; all other values are JSON.stringify'd. Errors in both modes are returned as `{ "error": "..." }`, in JS mode with the `line` of the code if the browser knows it.
 
 ## Extension UI
 
@@ -110,11 +116,13 @@ popup.js finds its tab with `browser.tabs.query({ active: true, currentWindow: t
 
 By message: `browser.runtime.sendMessage({ call: 'getState', args: [] })`. Up to 0.3.7 it called the functions of the background page directly, through `browser.runtime.getBackgroundPage()`. In a private window that returns `null`, and the popup stayed empty.
 
-`background.js` answers only the calls listed in `POPUP_CALLS`, and only if `sender.url` is the popup. Content scripts can send messages as well, and they run code for callers.
+`background.js` answers only the calls listed in `POPUP_CALLS`, and only if `sender.url` is the popup and `sender.tab` is not set, which means that the popup is not open in a tab or in a frame of a page. Content scripts can send messages as well, and they run code for callers.
 
 ### Keeping callers away from the extension
 
 The code of JS mode runs in the content script, which has `browser.storage` and `browser.runtime` like every part of an extension. With `browser.storage` a caller could change the auto-arm address and so get a tab on another site armed. `content_script.js` therefore deletes `browser` and `chrome` as soon as its listener is in place. Nothing that is added to it may need them later.
+
+Every page of the extension has the same functions. Up to version 0.3.8 a caller could load `popup.html` into a frame of the armed tab and use them there, because a content script may reach into the frames of its own extension. `frame-ancestors 'none'` in the manifest's `content_security_policy` forbids to show any page of FetchGate in a frame.
 
 ### Live polling
 
@@ -141,6 +149,12 @@ if (attempt !== armAttempt) return; // disarmed meanwhile; the state is not ours
 
 `onNewPage()` does the same when it puts the script into the next page. There a second counter, `newPages`, makes sure that what was found out about one page is not applied to the one after it.
 
+### When is the host ready?
+
+If there is no host, Firefox closes the port within milliseconds. If there is one, nothing tells the extension that it has opened its TCP port, unless the host says so with its ready message. `connect()` takes any message as proof, also a request. Without one it assumes after a while that a silent host is fine: after 400 ms, or after 10 seconds if the host has sent its ready message the last time (`hostSaysReady`, which is saved). So a slow host, for example in Docker, does not get the green badge before it can be reached, and an old one does not have to wait for it.
+
+A host that cannot get the port has to end within those 400 ms. `BIND_TIMEOUT` in the Python TCP host depends on that.
+
 ### Did the content script really run?
 
 `executeScript` succeeding does not prove it. On some pages (`about:support`, `about:addons`), and in Firefox also when a page is replaced while it is still loading, it resolves to `[null]` although nothing ran. So `inject()` only believes the content script's own return value: the origin of the page. A refusal is final only once the tab has finished loading; until then `inject()` tries again.
@@ -153,9 +167,19 @@ The script goes away with every page, so it may be missing when a request arrive
 
 The request itself is sent only once, because running it twice could do damage. The error "Receiving end does not exist" does not prove that nobody has received it: the browser reports the same if the page crashes while it is working on the request.
 
+### Two kinds of fetch()
+
+A content script has its own `fetch()` and that of the page, `content.fetch()`. Its own may read every site, but the browser sends its requests without `Origin` and `Referer`. Many sites refuse a `POST` like that (Django does by default). The page's `fetch()` sends both, but has to follow the rules for web pages.
+
+`send()` is the `fetch()` of both modes. It uses the page's for everything but `GET` and `HEAD` if it goes to the page's own site, and our own for the rest. With `GET` there is nothing to gain, and a service worker of the site could answer with an old copy.
+
+- **The page's security policy** can forbid the page to send anything. Then the request goes out through our own `fetch()`. But the error does not tell whether it was stopped before or after it was sent: if the policy only stops a redirect, the browser reports the same, and the site has dealt with the request already. So `isForbidden()` asks again in a way that sends nothing (`only-if-cached`) and waits for the browser to report a violation. Only then does our own `fetch()` send the request.
+- **A redirect to another site** ends in a `NetworkError`, as for the page itself. Nothing tells us about it reliably, so the error message mentions the possibility.
+- **The answer** belongs to the page, and code outside the page can do little with such an object: it cannot even add something to the data in it. `ownCopy()` makes a response of our own from it.
+
 ### Restoring the armed tab
 
-The armed tab is saved as an ID, its site (origin) and its address. The ID alone is not safe: each browser session counts tab IDs from 1 again, so after a restart the saved ID can belong to any other tab, which callers would then get access to. So only tabs on the saved site count, and of these rather the ones on the saved page. That is why the address is saved again for every page the armed tab goes to. The ID only decides between tabs on the same page. If it is still not clear which tab it was, none is armed and the user is asked.
+The armed tab is saved as an ID, its site (origin) and its address. The ID alone is not safe: each browser session counts tab IDs from 1 again, so after a restart the saved ID can belong to any other tab, which callers would then get access to. So only tabs on the saved site count, and of these rather the ones on the saved page. That is why the address is saved again for every page the armed tab goes to. They also have to be in the same container: the same page in another container can be logged in to a different account. The ID only decides between tabs on the same page. If it is still not clear which tab it was, none is armed and the user is asked.
 
 If the tab is found but its page cannot be used, it stays armed, as it would without the restart (`wasArmed` in `arm()`). Perhaps there is just no network yet.
 
@@ -166,6 +190,12 @@ For a tab in a private window only the ID is saved: nothing about private pages 
 ### Requests on a page that goes away
 
 A page that is left stops running its scripts, so its requests would never be answered. Since callers wait in line for the host, one missing answer would hold up all of them. The content script therefore answers whatever is still open with an error on `pagehide`.
+
+The browser cancels the requests of the page even earlier, when the tab starts to load the next page. That can be a second before `pagehide`, and looks like a problem of the network. `background.js` counts these moments (`pageLoads`), so that the caller learns the real reason.
+
+### The connection of the embedded host
+
+Firefox talks to a host through its stdin and stdout. An embedded script shares them with its own `print()`, with libraries, and with every program it starts: one stray line breaks the connection, and a program that reads its input swallows replies. `FetchGate()` therefore moves the connection to file descriptors of its own, which other programs do not inherit, and puts stderr and `/dev/null` in the old places. The TCP host uses the same class.
 
 ## Components / Deliverables
 
@@ -205,15 +235,15 @@ javac -d out src/*.java
 # Java: run via Docker (no JDK required)
 docker build -t fetchgate .
 
-# Java: run tests (73 tests, no external dependencies)
+# Java: run tests (no external dependencies)
 javac -d out src/*.java tests/*.java
 java  -cp out TestRunner
 
 # Python: run tests (no external dependencies)
-python3 host_py/test_fetchgate.py          # 38 tests - NM library, example
-python3 host_py/test_fetchgate_tcp_host.py # 31 tests - Python TCP host
+python3 host_py/test_fetchgate.py          # NM library, example
+python3 host_py/test_fetchgate_tcp_host.py # Python TCP host
 
-# Extension: run tests (57 tests, Node 18+, no external dependencies)
+# Extension: run tests (Node 18+, no external dependencies)
 node --test tests/extension.test.mjs
 ```
 

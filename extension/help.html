@@ -339,7 +339,7 @@ print(resp["status"], resp["body"])
 # JS mode - run arbitrary JavaScript in the tab
 resp = fg.fetch({"js": "return document.title"})
 print(resp["result"])</code></pre>
-        <div class="note"><strong>Do not write to the real stdout.</strong> It is the script's connection to Firefox. <code>FetchGate()</code> therefore redirects <code>print()</code> to stderr, which Firefox shows in the Browser Console (Ctrl+Shift+J). Writing to <code>sys.__stdout__</code> breaks the connection. Save your results to a file.</div>
+        <div class="note"><strong>Create <code>FetchGate()</code> before anything else.</strong> Firefox talks to the script through stdin and stdout, and <code>FetchGate()</code> takes both for itself. What you print goes to stderr, which Firefox shows in the Browser Console (Ctrl+Shift+J). Save your results to a file.</div>
       </div>
     </div>
     <div class="step">
@@ -373,15 +373,17 @@ cp FetchGate/fetchgate_py.json ~/.mozilla/native-messaging-hosts/fetchgate.json<
 {"__fg_id": 1, "max_reply": 33554432, "req": "{\"method\":\"GET\",\"url\":\"/api/data\"}"}
 
 // Reply from the extension - fetch mode
-{"__fg_id": 1, "status": 200, "statusText": "OK", "headers": {...}, "body": "..."}
+{"__fg_id": 1, "status": 200, "statusText": "OK", "url": "...",
+ "redirected": false, "headers": {...}, "body": "..."}
 
 // Reply - JS mode
 {"__fg_id": 1, "result": "..."}
 
-// Reply - error
-{"__fg_id": 1, "error": "description"}</code></pre>
+// Reply - error ("line" only in JS mode, and only if the browser knows it)
+{"__fg_id": 1, "error": "description", "line": 3}</code></pre>
   <p><code>req</code> is the request as a JSON string inside the JSON, as shown. Use a new <code>__fg_id</code> for every request: the extension copies it into the reply, so that your host can tell which request a reply belongs to.</p>
   <p><code>max_reply</code> is the size of the largest reply your host can take, in bytes. The most you can ask for is 32 MB, as shown. If you leave it out, the limit is 1 MB.</p>
+  <p>If your host needs a moment before others can reach it, send <code>{"__fg_ready": true}</code> once it is ready. The badge then changes to <strong>ON</strong> at the right time. Without this message, the extension assumes after 0.4 seconds that the host is ready.</p>
   <p>Wait at least 30 seconds for a reply. If the page in the armed tab is still loading, the extension itself waits up to 20 seconds for it.</p>
 
   <h2 id="troubleshooting">Troubleshooting</h2>
@@ -392,6 +394,7 @@ cp FetchGate/fetchgate_py.json ~/.mozilla/native-messaging-hosts/fetchgate.json<
     <li><code>~/.mozilla/native-messaging-hosts/fetchgate.json</code> exists</li>
     <li>The <code>path</code> in that file is an absolute path to an existing file</li>
     <li>That file is executable (<code>chmod +x</code>)</li>
+    <li>Firefox is not the Flatpak or Snap version: these run in a sandbox and may not be able to start a host</li>
   </ul>
 
   <h3>A notification says "Host Quit", or the badge shows ERR right after arming</h3>
