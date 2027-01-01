@@ -34,16 +34,22 @@ let port = null;
 // Whether the current NM connection has been confirmed as working.
 // Reset to false each time connect() opens a new port.
 // Set to true either when the first NM message arrives (immediate confirmation)
-// or when the 400 ms timer fires without a disconnect (fallback for idle hosts).
+// or when the timer below fires without a disconnect (fallback for silent hosts).
 // Until then the badge does not say ON: the host may still be starting, or fail to.
 // Checked by onDisconnect to distinguish "host not found" from "host stopped".
 let hostConfirmed = false;
 
-// Pending 400 ms confirmation timer for the connection connect() most recently
+// Pending confirmation timer for the connection connect() most recently
 // opened. Module-scoped so disarm() can cancel it: calling port.disconnect()
 // ourselves does not fire our own onDisconnect, so a timer left running would
 // outlive its connection and mark a later one as confirmed.
 let confirmTimer = null;
+
+// Whether the host says when it is ready, as it did the last time. The TCP hosts do since
+// version 0.3.9: they send {"__fg_ready": true} as soon as their port is open. A host that
+// does not is taken to be ready after 400 ms, which can be too early if it is slow to start,
+// for example in Docker.
+let hostSaysReady = false;
 
 // The reason the tab was last disarmed, and which tab it was.
 // Only shown in the popup when the popup is open on that same tab,
@@ -66,7 +72,7 @@ browser.storage.onChanged.addListener((changes) => {
 });
 
 // What is stored about the armed tab, see saveArmedTab().
-const ARMED_KEYS = ['armedTabId', 'armedSite', 'armedPage'];
+const ARMED_KEYS = ['armedTabId', 'armedSite', 'armedPage', 'armedContainer'];
 
 // Restore armed state after an extension reload or browser restart, then run the
 // auto-arm startup scan if no previously armed tab was restored.
@@ -74,17 +80,20 @@ browser.storage.local.get().then(async (saved) => {
     autoArmUrl = saved.autoArmUrl ?? null;
     syncAutoArmSite();
     autoArmEnabled = saved.autoArmEnabled ?? false;
+    hostSaysReady  = saved.hostSaysReady ?? false;
 
     if (saved.armedTabId != null) {
         // Tab IDs only mean something until the browser closes: the next session hands
         // out the same numbers again. The saved ID may belong to some other tab now, and
         // arming that would open it up to callers. So only tabs on the site that was
-        // armed count, and of these rather the ones on the same page. The ID decides only
-        // between tabs on the same page. If it is still not clear which one it was, the
-        // user has to say. (Version 0.3.7 did not save the page. When it is updated, the
-        // browser keeps running, so the ID still holds.)
+        // armed count, in the same container, because in another one the user may be logged
+        // in with another account. Of these, rather the ones on the same page. The ID
+        // decides only between tabs on the same page. If it is still not clear which one it
+        // was, the user has to say. (Version 0.3.7 did not save the page, and 0.3.8 not the
+        // container. When they are updated, the browser keeps running, so the ID still holds.)
         const tabs   = await browser.tabs.query({});
-        const onSite = tabs.filter(tab => saved.armedSite && originOf(tab.url) === saved.armedSite);
+        const onSite = tabs.filter(tab => saved.armedSite && originOf(tab.url) === saved.armedSite
+                                       && tab.cookieStoreId === (saved.armedContainer ?? tab.cookieStoreId));
         const onPage = onSite.filter(tab => !saved.armedPage || tab.url === saved.armedPage);
         const left   = onPage.length > 0 ? onPage : onSite;
         const tab    = onPage.find(tab => tab.id === saved.armedTabId) ?? (left.length === 1 ? left[0] : null);
@@ -128,28 +137,40 @@ function connect() {
     // again, the new port is a different object and this disconnect must be ignored.
     const thisPort = browser.runtime.connectNative('fetchgate');
     port = thisPort;
-    // The replies go to the port that brought the request. The global one may be a newer
-    // connection by the time a slow request is done.
-    thisPort.onMessage.addListener(msg => onRequestFromHost(msg, thisPort));
 
     // Reset confirmation state for this new connection.
-    // Give the host 400 ms to stay alive as a fallback: if the host binary is
-    // missing, Firefox disconnects the port within milliseconds, and hostConfirmed
-    // will still be false when onDisconnect fires. For hosts that do receive
-    // requests, onRequestFromHost sets hostConfirmed = true immediately on the
-    // first message, before the timer fires.
-    // Capture armedTabId now: if the user arms a different tab before the timer fires,
+    // Capture armedTabId now: if the user arms a different tab before the host is ready,
     // armedTabId will have changed and we must not fire a stale "Armed" notification.
     hostConfirmed = false;
     clearTimeout(confirmTimer);
     const armedTabAtConnect = armedTabId;
-    confirmTimer = setTimeout(() => {
+    const onReady = () => {
+        clearTimeout(confirmTimer);
         confirmTimer = null;
-        confirmHost();
+        hostConfirmed = true;
+        showBadge();
         if (armedTabId !== null && armedTabId === armedTabAtConnect && !pageBlocked) {
             notify('FetchGate Armed', 'Tab is ready - requests will be routed through this tab.');
         }
-    }, 400);
+    };
+
+    // Give the host some time to stay alive as a fallback: if the host binary is missing,
+    // Firefox disconnects the port within milliseconds, and hostConfirmed will still be
+    // false when onDisconnect fires. Wait longer if there should be a message from it.
+    confirmTimer = setTimeout(() => {
+        rememberHost(false);
+        onReady();
+    }, hostSaysReady ? 10_000 : 400);
+
+    // Any message from the host proves that it works, be it a request or that it is ready.
+    thisPort.onMessage.addListener(msg => {
+        const isFirst = port === thisPort && confirmTimer !== null;
+        if (isFirst || msg.__fg_ready) rememberHost(Boolean(msg.__fg_ready));
+        if (isFirst) onReady();
+        // The replies go to the port that brought the request. The global one may be a newer
+        // connection by the time a slow request is done.
+        if (!msg.__fg_ready) onRequestFromHost(msg, thisPort);
+    });
 
     thisPort.onDisconnect.addListener((_) => {
         // Guard: if port was already replaced (by disarm() nulling it eagerly or by a
@@ -181,11 +202,10 @@ function connect() {
     console.log('[FetchGate] Connecting to native host...');
 }
 
-// The host works: it has stayed alive for a moment, or it has sent a request.
-function confirmHost() {
-    if (hostConfirmed) return;
-    hostConfirmed = true;
-    showBadge();
+function rememberHost(saysReady) {
+    if (saysReady === hostSaysReady) return;
+    hostSaysReady = saysReady;
+    browser.storage.local.set({ hostSaysReady });
 }
 
 // Replies may be this big. More would take the browser so long to pass on that the
@@ -203,10 +223,6 @@ const MAX_REPLY_OLD_HOST = 1_000_100;
 // requests and discard stale ones. req is parsed with JSON.parse() here,
 // which validates JSON structure before anything reaches the content script.
 async function onRequestFromHost(msg, replyPort) {
-    // A message from the host proves it started successfully.
-    // Set now so onDisconnect doesn't misreport a fast-running host as "not found".
-    confirmHost();
-
     let response;
     try {
         const request = JSON.parse(msg.req);
@@ -250,12 +266,18 @@ async function runInArmedTab(request, maxReply) {
     // Send the request only once, whatever happens. Even if this fails it may have run, and
     // running it twice could do damage. The browser saying that there was nobody to receive
     // it proves nothing: it says the same if the page crashes while it is at work.
+    const left = { error: 'the tab navigated away before the request finished' };
+    const loads = pageLoads;
     try {
-        return await browser.tabs.sendMessage(tabId, { request, maxReply })
-            ?? { error: 'no response from content script' };
+        const reply = await browser.tabs.sendMessage(tabId, { request, maxReply });
+        // As soon as a tab starts to go elsewhere, the browser cancels what its page is
+        // requesting. The content script only sees a network error then, and if the new page
+        // is slow to come, it answers before it finds out.
+        if (loads !== pageLoads && reply?.error?.startsWith('NetworkError')) return left;
+        return reply ?? { error: 'no response from content script' };
     } catch (e) {
         if (!e.message.includes('Receiving end does not exist')) throw e;
-        return { error: 'the tab navigated away before the request finished' };
+        return left;
     }
 }
 
@@ -284,8 +306,9 @@ async function saveArmedTab(tabId) {
     const attempt = armAttempt;
     const tab = await browser.tabs.get(tabId).catch(() => null);
     if (!tab || attempt !== armAttempt) return;
-    const where = tab.incognito ? null : { armedSite: originOf(tab.url), armedPage: tab.url };
-    browser.storage.local.set({ armedTabId: tabId, armedSite: null, armedPage: null, ...where });
+    const where = tab.incognito ? null
+                : { armedSite: originOf(tab.url), armedPage: tab.url, armedContainer: tab.cookieStoreId };
+    browser.storage.local.set({ armedTabId: tabId, armedSite: null, armedPage: null, armedContainer: null, ...where });
 }
 
 // Put the content script into a tab. Resolves to the origin it runs on, to null if the
@@ -354,9 +377,9 @@ async function arm(tabId, wasArmed = false) {
     saveArmedTab(tabId);
 
     if (!port) {
-        // connect() defers the "Armed" notification by 400 ms so that if the host
-        // immediately fails, only one "host not found" notification fires instead of
-        // "Armed" followed immediately by "disconnected".
+        // connect() defers the "Armed" notification until the host has proved that it
+        // works, so that if the host immediately fails, only one "host not found"
+        // notification fires instead of "Armed" followed immediately by "disconnected".
         connect();
     } else {
         // Port already alive - host is confirmed running, notify immediately.
@@ -455,10 +478,11 @@ function getState() {
 // The popup sends messages instead of calling these functions on the background page:
 // in a private window getBackgroundPage() returns null.
 // Content scripts can send messages too, and they run code for callers, who must not be
-// able to arm another tab. So listen to the popup only.
+// able to arm another tab. So listen to the popup only. It is not in a tab; if popup.html
+// says that it is, somebody has opened it there.
 const POPUP_CALLS = { getState, armByUser, disarm, reconnect, startShortcutVerification };
 browser.runtime.onMessage.addListener(({ call, args }, sender) => {
-    if (sender.url !== browser.runtime.getURL('popup.html')) return;
+    if (sender.tab || sender.url !== browser.runtime.getURL('popup.html')) return;
     return Promise.resolve(POPUP_CALLS[call](...args));
 });
 
@@ -546,7 +570,8 @@ browser.tabs.onRemoved.addListener((tabId, { isWindowClosing }) => {
     }, 3000);
 });
 
-let newPages = 0; // counts the pages the armed tab goes through
+let pageLoads = 0; // counts how often the armed tab starts to load a page
+let newPages  = 0; // counts the pages it goes through
 
 // The armed tab shows a new page. The content script went away with the old one, so put
 // it into this one as well.
@@ -577,6 +602,8 @@ async function onNewPage(tabId) {
 // Takes care of the armed tab when it navigates. Also auto-arms any tab that finishes
 // loading on the configured site when no tab is currently armed.
 browser.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+    if (tabId === armedTabId && changeInfo.status === 'loading') pageLoads++;
+
     // A new page announces itself with its address, long before all its pictures are there.
     // While the tab is still being armed, arm() itself waits for the page.
     if (tabId === armedTabId && !arming && (changeInfo.url || changeInfo.status === 'complete')) {

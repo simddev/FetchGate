@@ -65,7 +65,7 @@ class FakeClock {
 //   'unloaded' rejects; the tab still has its address, and says that it is complete
 class Browser {
     constructor({ tabs = [], storage = {} } = {}) {
-        this.tabs = new Map(tabs.map(t => [t.id, { page: 'ok', status: t.page === 'loading' ? 'loading' : 'complete', discarded: t.page === 'unloaded', incognito: false, ...t }]));
+        this.tabs = new Map(tabs.map(t => [t.id, { page: 'ok', status: t.page === 'loading' ? 'loading' : 'complete', discarded: t.page === 'unloaded', incognito: false, cookieStoreId: 'firefox-default', ...t }]));
         this.storage = { ...storage };
         this.clock = new FakeClock();
         this.badges = {}; this.notices = []; this.ports = []; this.reloaded = []; this.received = []; this.injections = 0; this.active = null;
@@ -130,6 +130,7 @@ class Browser {
         }
         if (tab.fails) throw new Error(tab.fails);
         if (tab.slow) await new Promise(resolve => this.clock.setTimeout(resolve, tab.slow));
+        if (tab.reports) return { error: tab.reports };
         return { status: 200, body: `tab ${id} got ${JSON.stringify(message.request)}` };
     }
 
@@ -148,6 +149,7 @@ class Browser {
     notified(title) { return this.notices.filter(n => n.startsWith(title)).length; }
 
     async hostStarts() { await this.clock.advance(400); }
+    async hostIsReady(port = this.port) { port.onMessage.fire({ __fg_ready: true }); await settle(); }
     async hostDies(error = null) { this.port.error = error && { message: error }; this.port.onDisconnect.fire(this.port); await settle(); }
 
     // A caller sends something through the host.
@@ -234,7 +236,7 @@ test('restart: the same tab on the same site is armed again', async () => {
 });
 
 test('restart: an armed tab stays saved when the browser quits, but not when only its window is closed', async () => {
-    const saved = { armedTabId: 1, armedSite: 'https://shop.example', armedPage: SHOP.url };
+    const saved = { armedTabId: 1, armedSite: 'https://shop.example', armedPage: SHOP.url, armedContainer: 'firefox-default' };
     for (const [windowsLeft, storage, notices] of [[0, saved, 0], [1, {}, 1]]) {
         const b = await start({ tabs: windowsLeft ? [SHOP, { ...BANK, window: 2 }] : [SHOP] });
         await b.bg.armByUser(1);
@@ -255,11 +257,11 @@ test('a tab that is armed right after the window of the old one was closed stays
     await b.close(1, true);
     await b.bg.armByUser(2);
     await b.clock.advance(5000);
-    assert.deepEqual(b.storage, { armedTabId: 2, armedSite: 'https://bank.example', armedPage: BANK.url });
+    assert.deepEqual(b.storage, { armedTabId: 2, armedSite: 'https://bank.example', armedPage: BANK.url, armedContainer: 'firefox-default' });
 });
 
 test('restart: the tab is found again although it has a new ID', async () => {
-    const saved = { armedTabId: 7, armedSite: 'https://shop.example', armedPage: SHOP.url }, other = 'https://shop.example/other';
+    const saved = { armedTabId: 7, armedSite: 'https://shop.example', armedPage: SHOP.url, armedContainer: 'firefox-default' }, other = 'https://shop.example/other';
     for (const [tabs, expected, why] of [
         [[{ ...BANK, id: 7 }, { ...SHOP, id: 3 }], 3, 'the only tab on the site'],
         [[{ ...BANK, id: 7 }, { id: 3, url: other }], 3, 'the same, but it has moved on to another page'],
@@ -279,8 +281,29 @@ test('restart: the tab is found again although it has a new ID', async () => {
     }
 });
 
+test('restart: the same page in another container is another account, and not armed', async () => {
+    const inContainer = (id, n) => ({ ...SHOP, id, cookieStoreId: `firefox-container-${n}` });
+    const saved = { armedTabId: 1, armedSite: 'https://shop.example', armedPage: SHOP.url, armedContainer: 'firefox-container-1' };
+    for (const [tabs, expected, why] of [
+        [[inContainer(1, 2), inContainer(3, 1)], 3, 'the container counts for more than the ID'],
+        [[inContainer(1, 2)], null, 'the armed one is gone'],
+        [[{ ...SHOP, id: 1 }], null, 'a normal tab is not in the container either'],
+    ]) {
+        const b = await start({ tabs, storage: { ...saved } });
+        assert.equal(b.state.armedTabId, expected, why);
+        assert.equal(b.notified('FetchGate Disarmed'), expected ? 0 : 1, why);
+    }
+});
+
+test('update from 0.3.8: it saved no container, so the page and the ID decide', async () => {
+    const tabs = [SHOP, { ...SHOP, id: 5, cookieStoreId: 'firefox-container-1' }];
+    const b = await start({ tabs, storage: { armedTabId: 5, armedSite: 'https://shop.example', armedPage: SHOP.url } });
+    assert.equal(b.state.armedTabId, 5);
+    assert.equal(b.storage.armedContainer, 'firefox-container-1');
+});
+
 test('restart: the tab stays armed if its page cannot be used yet, for example without a network', async () => {
-    const saved = { armedTabId: 1, armedSite: 'https://shop.example', armedPage: SHOP.url };
+    const saved = { armedTabId: 1, armedSite: 'https://shop.example', armedPage: SHOP.url, armedContainer: 'firefox-default' };
     const b = await start({ tabs: [{ ...SHOP, page: 'refuses' }], storage: { ...saved } });
     await b.clock.advance(1000);
     assert.deepEqual([b.state.armedTabId, b.state.pageBlocked, b.badges[1]], [1, true, 'ERR']);
@@ -311,10 +334,10 @@ test('restart: a tab that the browser has not loaded yet is loaded and armed', a
 });
 
 test('restart: nothing about a private window is on the disk, and the user is told', async () => {
-    const b = await start({ tabs: [{ ...SHOP, incognito: true }] });
+    const b = await start({ tabs: [{ ...SHOP, incognito: true, cookieStoreId: 'firefox-private' }] });
     await b.bg.armByUser(1);
     await b.show(1, 'https://pay.example/checkout');
-    assert.deepEqual(b.storage, { armedTabId: 1, armedSite: null, armedPage: null });
+    assert.deepEqual(b.storage, { armedTabId: 1, armedSite: null, armedPage: null, armedContainer: null });
     // No other tab may be taken for it, not even one that has no site at all.
     const next = await start({ tabs: [{ id: 1, url: 'about:home' }, { ...SHOP, id: 2 }], storage: b.storage });
     assert.equal(next.state.armedTabId, null);
@@ -352,14 +375,14 @@ test('the saved address follows the armed tab, on its site and to other ones', a
     const b = await start({ tabs: [SHOP] });
     await b.bg.armByUser(1);
     await settle();
-    assert.deepEqual(b.storage, { armedTabId: 1, armedSite: 'https://shop.example', armedPage: 'https://shop.example/list' });
+    assert.deepEqual(b.storage, { armedTabId: 1, armedSite: 'https://shop.example', armedPage: 'https://shop.example/list', armedContainer: 'firefox-default' });
     for (const [armedSite, path, page] of [
         ['https://shop.example', '/cart'],
         ['https://shop.example', '/manual.pdf', 'refuses'],
         ['https://pay.example', '/checkout'],
     ]) {
         await b.show(1, armedSite + path, page);
-        assert.deepEqual(b.storage, { armedTabId: 1, armedSite, armedPage: armedSite + path });
+        assert.deepEqual(b.storage, { armedTabId: 1, armedSite, armedPage: armedSite + path, armedContainer: 'firefox-default' });
     }
     b.bg.disarm(1, 'test');
     assert.deepEqual(b.storage, {});
@@ -451,6 +474,20 @@ test('a request whose page crashes while working on it is not sent again either'
     assert.deepEqual([b.reloaded, b.answer(2).status], [[1], 200], 'the next one brings the page back');
 });
 
+test('a network error means that the page was left, if the tab has started to go elsewhere', async () => {
+    const network = 'NetworkError when attempting to fetch resource.', left = 'the tab navigated away before the request finished';
+    for (const [reports, leaves, expected] of [[network, true, left], [network, false, network], ['boom', true, 'boom']]) {
+        const b = await start({ tabs: [{ ...SHOP, slow: 50, reports }, BANK] });
+        await b.bg.armByUser(1);
+        await b.tabEvent(1, { status: 'loading' });   // before the request: does not count
+        await b.request(1);
+        await b.tabEvent(2, { status: 'loading' });   // some other tab: neither
+        if (leaves) await b.tabEvent(1, { status: 'loading' });
+        await b.clock.advance(50);
+        assert.deepEqual(b.answer(1), { __fg_id: 1, error: expected });
+    }
+});
+
 test('a request that waits for the page is answered when the tab is disarmed or closed', async () => {
     for (const end of [b => b.bg.disarm(1, 'test'), b => b.close(1)]) {
         const b = await start({ tabs: [SHOP] });
@@ -495,6 +532,73 @@ test('the badge says ON only once the host has proved that it runs', async () =>
     }
 });
 
+test('a host that says when it is ready is taken at its word, from the first time on', async () => {
+    const b = await start({ tabs: [SHOP] });
+    await b.bg.armByUser(1);
+    await b.clock.advance(50);
+    assert.equal(b.badges[1], '…');
+    await b.hostIsReady();
+    assert.deepEqual([b.badges[1], b.state.host, b.notified('FetchGate Armed')], ['ON', 'on', 1], 'at once');
+    assert.deepEqual(b.port.sent, [], 'this is not a request');
+    await b.clock.advance(20_000);
+    assert.equal(b.notified('FetchGate Armed'), 1);
+    assert.equal(b.storage.hostSaysReady, true);
+
+    // The next time it is slow. An update or a restart in between makes no difference.
+    const next = await start({ tabs: [SHOP], storage: { hostSaysReady: true } });
+    await next.bg.armByUser(1);
+    await next.clock.advance(9000);
+    assert.deepEqual([next.badges[1], next.state.host, next.notices], ['…', 'starting', []], 'nothing listens yet');
+    await next.hostIsReady();
+    assert.deepEqual([next.badges[1], next.notified('FetchGate Armed')], ['ON', 1]);
+});
+
+test('a host that is slow the first time is believed from the second time on', async () => {
+    const b = await start({ tabs: [SHOP] });
+    await b.bg.armByUser(1);
+    await b.hostStarts();
+    assert.equal(b.badges[1], 'ON', 'too early, but it may be a host that never says anything');
+    await b.clock.advance(1000);
+    await b.hostIsReady();
+    assert.deepEqual([b.notified('FetchGate Armed'), b.storage.hostSaysReady], [1, true]);
+    b.bg.disarm(1, 'test', true);
+    await b.bg.armByUser(1);
+    await b.clock.advance(1000);
+    assert.equal(b.badges[1], '…');
+});
+
+test('an older host after one that says when it is ready', async () => {
+    const storage = { hostSaysReady: true };
+    // It waits in silence for callers.
+    const silent = await start({ tabs: [SHOP], storage });
+    await silent.bg.armByUser(1);
+    await silent.clock.advance(10_000);
+    assert.deepEqual([silent.badges[1], silent.notified('FetchGate Armed'), silent.storage.hostSaysReady], ['ON', 1, false]);
+    silent.bg.disarm(1, 'test', true);
+    await silent.bg.armByUser(1);
+    await silent.hostStarts();
+    assert.equal(silent.badges[1], 'ON', 'the next time there is no need to wait');
+    // It sends a request: a script that is its own host, or a caller who was quick.
+    const busy = await start({ tabs: [SHOP], storage });
+    await busy.bg.armByUser(1);
+    await busy.request(1);
+    assert.deepEqual([busy.badges[1], busy.notified('FetchGate Armed'), busy.answer(1).status, busy.storage.hostSaysReady], ['ON', 1, 200, false]);
+});
+
+test('a host that is replaced or gone before it is ready does not count any more', async () => {
+    const b = await start({ tabs: [SHOP], storage: { hostSaysReady: true } });
+    await b.bg.armByUser(1);
+    const old = b.port;
+    b.bg.disarm(1, 'test', true);
+    await b.bg.armByUser(1);
+    assert.equal(b.ports.length, 2);
+    await b.hostIsReady(old);
+    assert.deepEqual([b.badges[1], b.state.host], ['…', 'starting']);
+    await b.hostDies();
+    await b.clock.advance(20_000);
+    assert.deepEqual([b.badges[1], b.notified('FetchGate - Host Quit'), b.notified('FetchGate Armed')], ['ERR', 1, 0]);
+});
+
 test('a page load does not turn the badge green while the host is gone', async () => {
     const b = await start({ tabs: [SHOP] });
     await b.bg.armByUser(1);
@@ -524,7 +628,7 @@ test('switching away from a tab that is still loading leaves only the new one ar
     assert.equal(b.state.armedTabId, 2);
     assert.equal(b.badges[2], 'ON');
     assert.notEqual(b.badges[1], 'ON');
-    assert.deepEqual(b.storage, { armedTabId: 2, armedSite: 'https://bank.example', armedPage: BANK.url });
+    assert.deepEqual(b.storage, { armedTabId: 2, armedSite: 'https://bank.example', armedPage: BANK.url, armedContainer: 'firefox-default' });
     assert.equal(b.notified('FetchGate Armed'), 1);
 });
 
@@ -829,11 +933,19 @@ test('background.js takes orders from the popup, but not from web pages', async 
     const [listener] = b.onMessage.listeners;
     // JS mode runs in the content script, which can send messages as well.
     assert.equal(listener({ call: 'armByUser', args: [2] }, { url: SHOP.url }), undefined);
+    // And it can load the popup's page into a frame, and use the functions that page has.
+    const popup = { url: 'moz-extension://fetchgate/popup.html' };
+    assert.equal(listener({ call: 'armByUser', args: [2] }, { ...popup, tab: { id: 1 }, frameId: 7 }), undefined);
     await settle();
     assert.equal(b.state.armedTabId, null);
-    const popup = { url: 'moz-extension://fetchgate/popup.html' };
     await listener({ call: 'armByUser', args: [2] }, popup);
     assert.equal((await listener({ call: 'getState', args: [] }, popup)).armedTabId, 2);
+});
+
+test('no page of FetchGate can be shown in a frame', () => {
+    // From there the code of callers could change the settings. Only the browser can prevent it.
+    const { content_security_policy: policy } = JSON.parse(fs.readFileSync(path.join(EXT, 'manifest.json'), 'utf8'));
+    assert.deepEqual(policy.split('; '), ["script-src 'self'", "object-src 'none'", "frame-ancestors 'none'"]);
 });
 
 test('the shortcut recorder understands every keyboard layout', async () => {
@@ -858,21 +970,35 @@ test('the shortcut recorder understands every keyboard layout', async () => {
 
 // ─── content_script.js ───────────────────────────────────────────────────────
 
-function openPage({ fetch } = {}) {
-    const onMessage = new FakeEvent(), pagehide = [];
+// A page with the content script in it. There are two kinds of fetch(): ours, which may
+// read everything, and the one of the page.
+function openPage({ fetch: ours, pageFetch = () => assert.fail('not through the page'), origin = 'https://shop.example', ...globals } = {}) {
+    const onMessage = new FakeEvent(), listeners = {};
     const page = vm.createContext({
-        URL, TextEncoder, TextDecoder, fetch, setTimeout,
+        URL, TextEncoder, TextDecoder, Request, Response, Headers, setTimeout, origin,
+        fetch: ours, content: { fetch: pageFetch },
+        performance,
         location: { origin: 'https://shop.example', href: 'https://shop.example/list' },
         browser: { runtime: { onMessage } }, chrome: { runtime: { onMessage } },
-        addEventListener: (type, fn) => { assert.equal(type, 'pagehide'); pagehide.push(fn); },
+        addEventListener: (type, fn) => { (listeners[type] ??= new Set()).add(fn); },
+        removeEventListener: (type, fn) => { listeners[type].delete(fn); },
+        ...globals,
     });
     page.window = page;
     const inject = () => load('content_script.js', page);
     return {
-        inject, onMessage, origin: inject(),
-        leave: (isTrusted = true) => { for (const fn of pagehide) fn({ isTrusted }); },
+        run: code => vm.runInContext(code, page), inject, onMessage, origin: inject(), listeners,
+        fire: (type, event) => { for (const fn of [...listeners[type] ?? []]) fn({ isTrusted: true, ...event }); },
+        leave(isTrusted = true) { this.fire('pagehide', { isTrusted }); },
         // Every answer given to one request. There must be exactly one.
         request(request, maxReply = 1_000_000) { const answers = []; onMessage.fire({ request, maxReply }, {}, r => answers.push(viaJson(r))); return answers; },
+        async ask(request) {
+            const answers = this.request(request);
+            for (let i = 0; i < 100 && answers.length === 0; i++) await new Promise(resolve => setTimeout(resolve, 5));
+            await settle();
+            assert.equal(answers.length, 1, `${answers.length} answers to ${JSON.stringify(request)}`);
+            return answers[0];
+        },
     };
 }
 
@@ -899,10 +1025,57 @@ test('JS mode returns every kind of result', async () => {
         ['1 + 1', { result: '' }],
         ['return function () {}', { error: 'result could not be serialized: it is a function' }],
         ['return Symbol("x")', { error: 'result could not be serialized: it is a symbol' }],
+        ['const a = {}; a.a = a; return a', { error: /^result could not be serialized: .*circular/i }],
     ]) {
-        const answers = page.request({ js });
-        await settle();
-        assert.deepEqual(answers, [expected], js);
+        const answer = await page.ask({ js });
+        if (expected.error instanceof RegExp) assert.match(answer.error, expected.error); else assert.deepEqual(answer, expected, js);
+    }
+});
+
+test('JS mode says so if JSON would make nothing of the result', async () => {
+    // Elements have all their properties on the prototype, so JSON makes {} of them.
+    class HTMLLIElement { get nodeType() { return 1; } get textContent() { return 'x'; } get [Symbol.toStringTag]() { return 'HTMLLIElement'; } }
+    class NodeList { constructor(n) { for (let i = 0; i < n; i++) this[i] = new HTMLLIElement(); } get [Symbol.toStringTag]() { return 'NodeList'; } }
+    const page = openPage({ fetch: async () => new Response('{}'), li: new HTMLLIElement(), list: new NodeList(2), none: new NodeList(0), FormData, URLSearchParams, Blob });
+    for (const [js, lost] of [
+        ['return li', 'HTMLLIElement'], ['return [li, li]', 'HTMLLIElement'], ['return list', 'NodeList'], ['return none', 'NodeList'],
+        ['return new Map([[1, 2]])', 'Map'], ['return new Set([1])', 'Set'], ['return new Error("x")', 'Error'], ['return await fetch("/x")', 'Response'],
+        ['const r = await fetch("/x"); return {data: r.json()}', 'Promise'], ['return [[], {a: {b: new ArrayBuffer(2)}}]', 'ArrayBuffer'],
+        ['return new Headers()', 'Headers'], ['return new FormData()', 'FormData'], ['return new URLSearchParams("a=1")', 'URLSearchParams'], ['return new Blob(["x"])', 'Blob'],
+    ]) assert.deepEqual(await page.ask({ js }), { error: `result could not be serialized: JSON has no form for ${lost}` }, js);
+    // Empty is not wrong. And a result with something in it is worth more than an error.
+    for (const [js, result] of [
+        ['return {}', '{}'], ['return []', '[]'], ['return [{}, {a: {}}]', '[{},{"a":{}}]'], ['return {a: undefined, b() {}}', '{}'], ['return Object.create(null)', '{}'],
+        ['return new Uint8Array(0)', '{}'], ['return new (class Cart {})', '{}'], ['return {nodeType: 1, attributes: {}}', '{"nodeType":1,"attributes":{}}'], ['return {nodeType: {}}', '{"nodeType":{}}'],
+        ['return {title: "x", li}', '{"title":"x","li":{}}'], ['return [li, null]', '[{},null]'], ['return {ok: false, m: new Map()}', '{"ok":false,"m":{}}'],
+        ['return {at: new Date(0), li}', '{"at":"1970-01-01T00:00:00.000Z","li":{}}'],
+    ]) assert.deepEqual(await page.ask({ js }), { result }, js);
+});
+
+test('JS mode names the line that an error comes from', async () => {
+    // Firefox puts this into its errors. Two lines come before the code of the caller.
+    const ours = 'moz-extension://f/content_script.js', code = `${ours} line 100 > AsyncFunction`, rest = `executeJs@${ours}:101:34\n@${ours}:30:45\n`;
+    const page = openPage({ fail: fields => { throw Object.assign(new Error('boom'), fields); } });
+    for (const [stack, line, why] of [
+        [`f@${code}:4:9\nanonymous@${code}:5:1\n${rest}`, 2, 'where it happened, not where that was called'],
+        [`send@${ours}:190:9\nanonymous@${code}:5:7\n${rest}`, 3, 'in something of ours that the code has called'],
+        [`@${code} line 4 > eval:9:1\nanonymous@${code}:4:1\n${rest}`, 2, 'in a text that the code has run'],
+        ['f@https://shop.example/app.js:7:1\n', undefined, 'in the page'],
+        ['', undefined, 'the browser does not know'],
+    ]) assert.deepEqual(await page.ask({ js: `1;\n2;\nfail(${JSON.stringify({ stack })})` }), { error: 'boom', ...line && { line } }, why);
+
+    // It books mistakes in the code itself under the file that wanted to run it.
+    page.run(`{
+        const proto = Object.getPrototypeOf(async function () {}), Real = proto.constructor;
+        Object.defineProperty(proto, 'constructor', { value: function (...args) {
+            try { return new Real(...args); } catch (e) { throw Object.assign(e, { fileName: '${ours}', lineNumber: foundIn, stack: ${JSON.stringify(rest)} }); }
+        } });
+    }`);
+    for (const [js, foundIn, line] of [['1;\nvar 5x;\n3;', 4, 2], ['return (', 4, 1]]) {
+        page.run(`foundIn = ${foundIn}`);
+        const answer = await page.ask({ js });
+        assert.ok(answer.error.length > 5);
+        assert.equal(answer.line, line, 'a missing bracket is noticed after the last line');
     }
 });
 
@@ -918,11 +1091,7 @@ test('JS mode reports an error whatever the code throws', async () => {
         ['throw null', 'null'],
         ['throw ""', 'unknown error'],
         ['throw Object.create(null, {message: {get() { throw 1 }}})', 'unknown error'],
-    ]) {
-        const answers = page.request({ js });
-        await settle();
-        assert.deepEqual(answers, [{ error: expected }], js);
-    }
+    ]) assert.deepEqual(await page.ask({ js }), { error: expected }, js);
 });
 
 test('requests still running when the page goes away are answered, once', async () => {
@@ -960,7 +1129,7 @@ test('fetch mode returns text in the right encoding', async () => {
         const page = openPage({ fetch: async () => new Response(bytes, { status: 201, statusText: 'Made', headers: type ? { 'content-type': type } : {} }) });
         const answers = page.request({ url: '/x' });
         await new Promise(resolve => setTimeout(resolve, 20));
-        assert.deepEqual(answers, [{ status: 201, statusText: 'Made', headers: type ? { 'content-type': type } : {}, body }], type);
+        assert.deepEqual(answers, [{ status: 201, statusText: 'Made', url: '', redirected: false, headers: type ? { 'content-type': type } : {}, body }], type);
     }
 });
 
@@ -977,4 +1146,158 @@ test('a reply that the host cannot take becomes an error, in both modes', async 
     assert.equal((await ask({ url: '/x' }, size)).answer.body, body, 'exactly at the limit');
     assert.deepEqual((await ask({ url: '/x' }, size - 1)).answer, { error: `response too large (${size} bytes, the limit is ${size - 1})` });
     assert.match((await ask({ js: `return '"'.repeat(600)` }, 1000)).answer.error, /^response too large \(12\d\d bytes, the limit is 1000\)$/, 'escaping counts too');
+});
+
+test('fetch mode: what becomes of the request', async () => {
+    const sent = [];
+    const record = async (url, init) => { sent.push([url, viaJson(init)]); return new Response(''); };
+    const page = openPage({ fetch: record });
+    for (const [request, url, init] of [
+        [{ url: '/a' }, 'https://shop.example/a', { method: 'GET', cache: 'no-cache' }],
+        [{ url: 'b?x=1', method: 'get' }, 'https://shop.example/b?x=1', { method: 'GET', cache: 'no-cache' }],
+        [{ url: '/c', method: 'head', headers: { A: '1' }, credentials: 'omit' }, 'https://shop.example/c', { method: 'HEAD', cache: 'no-cache', headers: { A: '1' }, credentials: 'omit' }],
+        // The browser corrects only the most common methods by itself.
+        [{ url: 'https://api.example/d', method: 'patch', body: '{}' }, 'https://api.example/d', { method: 'PATCH', body: '{}' }],
+        [{ url: 'https://api.example/e', method: 'POST', body: '' }, 'https://api.example/e', { method: 'POST', body: '' }],
+    ]) {
+        sent.length = 0;
+        assert.equal((await page.ask(request)).status, 200);
+        assert.deepEqual(sent, [[url, init]]);
+    }
+    sent.length = 0;
+    for (const [request, error] of [
+        [{}, /^missing 'url'$/], [{ url: '' }, /^missing 'url'$/], [{ url: 'http://' }, /valid url/i],
+        [{ url: '/a', method: 'POST', body: { a: 1 } }, /^'body' must be a string/], [{ url: '/a', method: 'POST', body: [1] }, /^'body' must be a string/],
+    ]) assert.match((await page.ask(request)).error, error);
+    assert.deepEqual(sent, [], 'nothing may be sent');
+});
+
+// The fetch() of the page. It alone sends Origin and Referer, but it has to follow the rules
+// for web pages, and what it returns can hardly be used by our own code.
+
+const described = (response, fields) => Object.defineProperties(response, Object.fromEntries(Object.entries(fields).map(([k, value]) => [k, { value }])));
+const POST = { url: '/cart', method: 'POST', body: '{"a":1}', headers: { 'X-A': '1' } };
+
+test('what changes something on the own site goes through the fetch() of the page, everything else through ours', async () => {
+    for (const mode of ['fetch', 'js']) {
+        for (const [method, url, origin, expected] of [
+            ['POST', '/cart', undefined, 'page'], ['PUT', 'https://shop.example/cart', undefined, 'page'], ['DELETE', '/cart', undefined, 'page'], ['patch', '/cart', undefined, 'page'],
+            ['GET', '/cart', undefined, 'ours'], ['get', '/cart', undefined, 'ours'], ['HEAD', '/cart', undefined, 'ours'],
+            ['POST', 'https://api.shop.example/cart', undefined, 'ours'], ['POST', 'http://shop.example/cart', undefined, 'ours'],
+            ['POST', '/cart', 'null', 'ours'],   // the page is in a sandbox
+        ]) {
+            const used = [];
+            const by = name => async (resource, init) => { used.push([name, resource.url ?? resource, (init?.method ?? resource.method).toUpperCase()]); return new Response('ok'); };
+            const page = openPage({ fetch: by('ours'), pageFetch: by('page'), ...origin && { origin } });
+            const answer = await page.ask(mode === 'fetch' ? { url, method } : { js: `return (await fetch(${JSON.stringify(url)}, {method: '${method}'})).text()` });
+            assert.deepEqual([answer.body ?? answer.result, used], ['ok', [[expected, new URL(url, 'https://shop.example').href, method.toUpperCase()]]], `${mode} ${method} ${url}`);
+        }
+    }
+    const page = openPage({ fetch: async () => new Response('ours'), pageFetch: async () => new Response('page') });
+    for (const [url, expected] of [['https://shop.example/cart', 'page'], ['https://api.shop.example/cart', 'ours']]) {
+        assert.deepEqual(await page.ask({ js: `return (await fetch(new Request('${url}', {method: 'POST'}))).text()` }), { result: expected });
+    }
+});
+
+test('the request and the answer of the page arrive complete', async () => {
+    let got;
+    const page = openPage({ pageFetch: async request => {
+        got = [request.url, request.method, request.headers.get('x-a'), await request.text()];
+        return described(new Response('{"ok":true}', { status: 201, statusText: 'Made', headers: { 'X-B': '2' } }), { url: 'https://shop.example/cart/7', redirected: true, type: 'basic' });
+    } });
+    const answer = { status: 201, statusText: 'Made', url: 'https://shop.example/cart/7', redirected: true, headers: { 'content-type': 'text/plain;charset=UTF-8', 'x-b': '2' }, body: '{"ok":true}' };
+    assert.deepEqual(await page.ask(POST), answer);
+    assert.deepEqual(got, ['https://shop.example/cart', 'POST', '1', '{"a":1}']);
+    const js = `const r = await fetch('/cart', {method: 'POST', body: '{"a":1}', headers: {'X-A': '1'}});
+        return [r.status, r.statusText, r.url, r.redirected, r.type, r.headers.get('x-b'), await r.clone().text(), await r.json()]`;
+    assert.deepEqual(JSON.parse((await page.ask({ js })).result), [201, 'Made', answer.url, true, 'basic', '2', '{"ok":true}', { ok: true }]);
+    assert.deepEqual(got, ['https://shop.example/cart', 'POST', '1', '{"a":1}']);
+    // Other ways to say the same.
+    for (const js of [`new Request('https://shop.example/cart', {method: 'POST', body: 'x'})`, `new Request('https://shop.example/a'), {method: 'POST', body: 'x'}`, `new URL('https://shop.example/cart'), {method: 'POST', body: 'x'}`]) {
+        assert.deepEqual(await page.ask({ js: `return (await fetch(${js})).status` }), { result: '201' });
+        assert.deepEqual([got[1], got[3]], ['POST', 'x'], js);
+    }
+});
+
+test('answers that scripts cannot copy as they are', async () => {
+    for (const [status, body, isCopy] of [[204, '', true], [304, '', true], [999, 'no', false], [0, '', false]]) {
+        const page = openPage({ pageFetch: async () => isCopy
+            ? described(new Response(null, { status }), { ofThePage: true, body: {} })   // Firefox has something there
+            : described(new Response(body), { ofThePage: true, status }) });
+        const answer = await page.ask(POST);
+        assert.deepEqual([answer.status, answer.body], [status, body]);
+        assert.deepEqual(await page.ask({ js: "const r = await fetch('/x', {method: 'POST'}); return [r.status, await r.text(), !r.ofThePage]" }), { result: JSON.stringify([status, body, isCopy]) });
+    }
+});
+
+// A page that is not allowed to connect to its own site. What the browser does then was
+// measured: the request fails, and just after that it reports what it has stopped.
+function withPolicy({ stops, disposition = 'enforce' }) {
+    const sent = [], probes = [];
+    const page = openPage({
+        fetch: async request => { sent.push(['ours', request.method, await request.text()]); return new Response('ok'); },
+        pageFetch: async (resource, init) => {
+            const probe = init?.cache === 'only-if-cached' && init.mode === 'same-origin';
+            const url = resource.url ?? resource;
+            if (probe) probes.push(url); else sent.push(['page', resource.method, await resource.text()]);
+            if (stops === 'everything' || (stops === 'redirect' && !probe)) setImmediate(() => page.fire('securitypolicyviolation', { disposition, blockedURI: url }));
+            throw new TypeError('NetworkError when attempting to fetch resource.');
+        },
+    });
+    return { page, sent, probes };
+}
+
+test('if the policy of the page forbids the request, it goes out through our fetch()', async () => {
+    const { page, sent } = withPolicy({ stops: 'everything' });
+    assert.equal((await page.ask(POST)).body, 'ok');
+    assert.deepEqual(sent, [['page', 'POST', '{"a":1}'], ['ours', 'POST', '{"a":1}']], 'complete, although the first attempt had the body already');
+    assert.equal(page.listeners.securitypolicyviolation.size, 0);
+});
+
+test('a request that may have arrived is never sent again', async () => {
+    const error = 'NetworkError when attempting to fetch resource. The request may still have arrived, for example if the site redirected it to another site.';
+    for (const [why, options] of [
+        ['the server is gone, or the site has redirected it to another one', { stops: 'nothing' }],
+        ['the policy stops a redirect: the report looks the same', { stops: 'redirect' }],
+        ['a policy that is only being tried out stops nothing', { stops: 'everything', disposition: 'report' }],
+    ]) {
+        const { page, sent } = withPolicy(options);
+        assert.deepEqual(await page.ask(POST), { error }, why);
+        assert.deepEqual(sent, [['page', 'POST', '{"a":1}']], why);
+        assert.equal(page.listeners.securitypolicyviolation.size, 0);
+    }
+});
+
+test('the page cannot fake the report of the browser', async () => {
+    const { page, sent, probes } = withPolicy({ stops: 'nothing' });
+    const answers = page.request(POST);
+    while (probes.length === 0) await settle();
+    page.fire('securitypolicyviolation', { disposition: 'enforce', blockedURI: probes[0], isTrusted: false });
+    page.fire('securitypolicyviolation', { disposition: 'enforce', blockedURI: 'https://shop.example/cart' });   // real, but about some other request
+    await new Promise(resolve => setTimeout(resolve, 250));
+    assert.deepEqual([answers.length, sent.length], [1, 1]);
+});
+
+test('a request that the code gives up is not an error of the network', async () => {
+    let calls = 0;
+    const page = openPage({ AbortController, pageFetch: request => { calls++; return new Promise((_, reject) => request.signal.addEventListener('abort', () => reject(new TypeError('of the page')))); } });
+    const js = `const c = new AbortController(); setTimeout(() => c.abort(), 5);
+        try { await fetch('/x', {method: 'POST', signal: c.signal}) } catch (e) { return e.name }`;
+    assert.deepEqual(await page.ask({ js }), { result: 'AbortError' });
+    assert.equal(calls, 1, 'no need to ask why');
+});
+
+test('code may use the name "content" for itself', async () => {
+    const page = openPage({ pageFetch: async () => new Response('ok') });
+    await page.ask({ js: 'content = "text of the page"; return content' });
+    assert.equal((await page.ask(POST)).body, 'ok');
+});
+
+test('a page that is left while its request runs: the caller learns why', async () => {
+    const page = openPage({ pageFetch: async () => { throw new TypeError('NetworkError when attempting to fetch resource.'); } });
+    const answers = page.request(POST);
+    await settle();
+    page.leave();   // the browser has cancelled the request just before
+    await new Promise(resolve => setTimeout(resolve, 250));
+    assert.deepEqual(answers, [{ error: 'the tab navigated away before the request finished' }]);
 });

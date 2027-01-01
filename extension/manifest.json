@@ -18,6 +18,8 @@
     "persistent": true
   },
 
+  "content_security_policy": "script-src 'self'; object-src 'none'; frame-ancestors 'none'",
+
   "icons": {
     "16": "icon-16.svg",
     "32": "icon-16.svg",
