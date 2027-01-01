@@ -28,10 +28,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from fetchgate import FetchGate, FetchGateError
 
-fg = FetchGate()
-# The real stdout is this script's connection to Firefox. FetchGate() redirects
-# print() to stderr, which Firefox shows in the Browser Console. Save results to a
-# file, and never write to sys.__stdout__: that would break the connection.
+fg = FetchGate()  # before anything else
+# Firefox talks to this script through stdin and stdout. What you print goes to stderr
+# instead, which Firefox shows in the Browser Console. Save results to a file.
 
 # --- put your fetch calls below ---
 

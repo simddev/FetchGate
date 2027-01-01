@@ -536,11 +536,22 @@ def _spawn_host(port: int, **extra_env: str) -> subprocess.Popen:
         env=env,
     )
     assert p.stdin and p.stdout and p.stderr  # all three are PIPEs
+    # If a bug is back, a test may wait for a message that never comes. Killing the host
+    # turns that into a failure instead of a suite that hangs.
+    p.watchdog = threading.Timer(20, p.kill)
+    p.watchdog.start()
     return p
+
+
+def _next_message(p: subprocess.Popen) -> dict:
+    """The next message from the host to the browser."""
+    (length,) = struct.unpack("<I", p.stdout.read(4))
+    return json.loads(p.stdout.read(length).decode())
 
 
 def _reap(p: subprocess.Popen) -> None:
     """Kill if still running, then close every pipe so no ResourceWarning leaks."""
+    p.watchdog.cancel()
     if p.poll() is None:
         p.kill()
     p.wait(timeout=5)
@@ -619,6 +630,7 @@ class TestNoFalseEofUnderLoad(unittest.TestCase):
         def browser():
             """Answer NM requests the way the extension does."""
             try:
+                _next_message(p)  # that the host is ready
                 while True:
                     header = p.stdout.read(4)
                     if len(header) < 4:
@@ -677,12 +689,8 @@ class TestUnansweredRequest(unittest.TestCase):
         self.port = _free_port()
         self.p = _spawn_host(self.port, FETCHGATE_TIMEOUT="0.4")
         self.addCleanup(_reap, self.p)
-        # If the bug is back these tests wait for a request that never comes. Killing
-        # the host turns that into a failure instead of a suite that hangs.
-        watchdog = threading.Timer(10, self.p.kill)
-        watchdog.start()
-        self.addCleanup(watchdog.cancel)
         self.assertTrue(_wait_for_listening(self.p), "host never started listening")
+        self.assertEqual(_next_message(self.p), {"__fg_ready": True})
 
     def call(self, url: str) -> dict:
         with socket.create_connection(("127.0.0.1", self.port), timeout=5) as s:
@@ -690,8 +698,7 @@ class TestUnansweredRequest(unittest.TestCase):
             return json.loads(s.makefile("rb").readline())
 
     def next_request(self) -> dict:
-        (length,) = struct.unpack("<I", self.p.stdout.read(4))
-        return json.loads(self.p.stdout.read(length))
+        return _next_message(self.p)
 
     def reply(self, fg_id: int, body: str) -> None:
         data = json.dumps({"__fg_id": fg_id, "body": body}).encode()
@@ -730,6 +737,34 @@ class TestUnansweredRequest(unittest.TestCase):
         self.reply(self.next_request()["__fg_id"], "ok")
         caller.join(timeout=5)
         self.assertEqual(answer, [{"body": "ok"}])
+
+
+class TestReady(unittest.TestCase):
+    """The badge shows ON when the host says that it is ready: not before its port is open."""
+
+    def test_first_message_arrives_when_the_port_is_open_and_only_then(self):
+        port = _free_port()
+        with socket.socket() as other:  # has the port for a moment, like the host of another browser
+            other.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            other.bind(("127.0.0.1", port))
+            other.listen()
+            refused = _spawn_host(port)
+            self.addCleanup(_reap, refused)
+            self.assertEqual(refused.wait(timeout=10), 1)
+            self.assertEqual(refused.stdout.read(), b"", "it must not claim to be ready")
+        p = _spawn_host(port)
+        self.addCleanup(_reap, p)
+        self.assertEqual(_next_message(p), {"__fg_ready": True})
+        socket.create_connection(("127.0.0.1", port), timeout=1).close()
+
+    def test_browser_that_is_gone_already(self):
+        port = _free_port()
+        p = _spawn_host(port)
+        self.addCleanup(_reap, p)
+        p.stdout.close()
+        p.stdin.close()
+        self.assertEqual(p.wait(timeout=10), 0)
+        self.assertNotIn("Traceback", p.stderr.read().decode())
 
 
 class TestSettings(unittest.TestCase):

@@ -20,11 +20,10 @@ See fetchgate_py.json in the project root for the manifest template.
 
 Notes
 -----
-- The real stdout is the connection to Firefox. FetchGate redirects sys.stdout
-  to sys.stderr on construction, so that print() does not write into it;
-  Firefox shows stderr in the Browser Console. Never write to sys.__stdout__:
-  it is still the real stdout, and anything written there breaks the
-  connection. Save results to a file instead.
+- Firefox talks to the script through stdin and stdout. FetchGate() takes both
+  for itself, so create it before anything else. From then on, whatever the
+  script or a program started by it prints goes to stderr, which Firefox shows
+  in the Browser Console, and their input is empty. Save results to a file.
 - Firefox launches (and owns) the process lifetime. The script runs once
   and exits; to run it again, click "Reconnect" in the popup.
 - Responses with {"error": "..."} are returned normally, not raised.
@@ -40,6 +39,7 @@ Notes
 """
 
 import json
+import os
 import select
 import struct
 import sys
@@ -80,16 +80,20 @@ class FetchGate:
     _buf = b""                     # received, but not yet returned by _read()
 
     def __init__(self) -> None:
-        # Capture the real stdin/stdout before anything else touches them.
-        self._out = sys.stdout.buffer
-        self._in  = sys.stdin.buffer
+        # Nobody else may use the connection to Firefox: a single stray line breaks it.
+        # Programs started by the script would inherit stdin and stdout, print into the
+        # connection, read replies from it, and keep it open after the script has ended.
+        # So move it to descriptors of our own, which are not inherited.
+        self._in  = os.fdopen(os.dup(0), "rb")
+        self._out = os.fdopen(os.dup(1), "wb")
         self._seq = 0
 
-        # Redirect text stdout to stderr so accidental print() calls cannot
-        # corrupt the binary Native Messaging stream - same reason as the
-        # System.setOut(System.err) call in the Java host's Main.java.
-        # sys.__stdout__ is still the real one: writing to it breaks the connection.
-        sys.stdout = sys.stderr  # type: ignore[assignment]
+        # In its place: nothing to read, and everything printed goes to stderr.
+        nothing = os.open(os.devnull, os.O_RDONLY)
+        os.dup2(nothing, 0)
+        os.close(nothing)
+        os.dup2(2, 1)
+        sys.stdout = sys.stderr  # type: ignore[assignment]  # shows up at once
 
     def fetch(self, spec: dict, timeout: Optional[float] = None) -> dict:
         """Send a request through the armed tab and return the response.
@@ -106,8 +110,11 @@ class FetchGate:
                 "body":        "...",                # optional, for POST/PUT
                 "credentials": "same-origin",        # optional
             }
-            Returns: {"status": 200, "statusText": "OK", "headers": {...}, "body": "..."}
-            body is always a string - parse it with json.loads() if needed.
+            Returns: {"status": 200, "statusText": "OK", "url": "...", "redirected": False,
+                      "headers": {...}, "body": "..."}
+            body is always a string, in both directions: use json.loads() and json.dumps().
+            redirected is True if the site sent the request on, for example to its login
+            page; url is the address that answered.
 
         JS mode - execute arbitrary JavaScript and return the result:
             spec = {"js": "return document.title"}
@@ -119,7 +126,8 @@ class FetchGate:
             access (tab cookies/session inherited), but cannot read page-level
             JS variables set by the site's own scripts.
 
-        Both modes return {"error": "..."} on failure rather than raising.
+        Both modes return {"error": "..."} on failure rather than raising. In JS mode
+        "line" says where in the code it happened, if the browser knows it.
 
         Raises
         ------

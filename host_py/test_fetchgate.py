@@ -9,12 +9,14 @@ No external dependencies - standard library only.
 
 import io
 import json
+import os
+import signal
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
-import os
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from fetchgate import FetchGate, FetchGateError, FetchGateSizeError, FetchGateTimeoutError
@@ -32,7 +34,7 @@ def make_fg(*responses) -> tuple:
     """
     Return (fg, out_buf) where fg is a FetchGate wired to fake in-memory
     streams. responses are dicts that Firefox would send back.
-    Bypasses __init__ to avoid touching sys.stdin / sys.stdout.
+    Bypasses __init__, which takes over stdin and stdout of the whole process.
     """
     in_buf  = io.BytesIO(b"".join(nm_encode(r) for r in responses))
     out_buf = io.BytesIO()
@@ -353,41 +355,99 @@ class TestFetchTimeout(unittest.TestCase):
         self.assertNotIsInstance(caught.exception, FetchGateTimeoutError)
 
 
-# ── sys.stdout redirect ───────────────────────────────────────────────────────
+# ── The connection belongs to FetchGate alone ─────────────────────────────────
 
-class TestStdoutRedirect(unittest.TestCase):
+class TestConnectionIsPrivate(unittest.TestCase):
+    """Whatever a script and the programs it starts do, the connection stays clean.
 
-    def test_init_redirects_sys_stdout_to_sys_stderr(self):
-        original_stdout = sys.stdout
-        original_stdin  = sys.stdin
+    Regression: only print() was kept away from it. Programs started by the script
+    inherited the connection: one that printed something broke it, one that read its
+    input swallowed replies, and one that was left running kept it open.
+    """
+
+    def run_script(self, line: str) -> str:
+        """Run a script that sends a request, executes line, and sends another one.
+
+        Answers like the browser: one request after the other, and nothing in between.
+        Returns what arrived on stderr.
+        """
+        script = "\n".join([
+            "import os, subprocess, sys",
+            "sys.path.insert(0, %r)" % os.path.dirname(os.path.abspath(__file__)),
+            "from fetchgate import FetchGate",
+            "fg = FetchGate()",
+            "assert fg.fetch({'url': '/1'}) == {'body': '/1'}",
+            line,
+            "assert fg.fetch({'url': '/2'}) == {'body': '/2'}",
+            "print('done')",
+        ])
+        p = subprocess.Popen([sys.executable, "-c", script], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        watchdog = threading.Timer(5, p.kill)  # a program that waits for input, for example
+        watchdog.start()
         try:
-            fake_out_buf = io.BytesIO()
-            fake_in_buf  = io.BytesIO()
-
-            class FakeOut:
-                buffer = fake_out_buf
-
-            class FakeIn:
-                buffer = fake_in_buf
-
-            sys.stdout = FakeOut()
-            sys.stdin  = FakeIn()
-
-            fg = FetchGate()
-
-            self.assertIs(sys.stdout, sys.stderr)
+            for number in (1, 2):
+                header = p.stdout.read(4)
+                self.assertEqual(len(header), 4, "the script has ended: %s" % line)
+                (length,) = struct.unpack("<I", header)
+                message = p.stdout.read(length)
+                self.assertEqual(message[:12], b'{"__fg_id": ', line)
+                request = json.loads(message.decode())
+                self.assertEqual((request["__fg_id"], json.loads(request["req"])), (number, {"url": "/%d" % number}), line)
+                p.stdin.write(nm_encode({"__fg_id": number, "body": "/%d" % number}))
+                p.stdin.flush()
+            rest, errors = p.communicate()
+            self.assertEqual((rest, p.returncode), (b"", 0), errors.decode())
+            return errors.decode()
         finally:
-            sys.stdout = original_stdout
-            sys.stdin  = original_stdin
+            watchdog.cancel()
+            p.kill()
+            p.wait()
+            for stream in (p.stdin, p.stdout, p.stderr):
+                stream.close()
 
-    def test_sys_dunder_stdout_preserved_after_redirect(self):
-        """sys.__stdout__ must still point to the real original stdout."""
-        # Python always keeps __stdout__ as the original; verify we haven't
-        # broken this by redirecting sys.stdout in __init__.
-        self.assertIsNotNone(sys.__stdout__)
-        # After any FetchGate construction in other tests, __stdout__ should
-        # still be a writable stream (not stderr, which is read-only in some envs)
-        self.assertTrue(hasattr(sys.__stdout__, "write"))
+    def test_printing_goes_to_stderr(self):
+        for line in (
+            "print('hello')",
+            "sys.__stdout__.write('hello'); sys.__stdout__.flush()",
+            "os.write(1, b'hello')",
+            "subprocess.check_call(['echo', 'hello'])",
+            "os.system('echo hello')",
+        ):
+            errors = self.run_script(line)
+            self.assertIn("hello", errors, line)
+            self.assertIn("done", errors, line)
+
+    def test_nobody_else_reads_the_replies(self):
+        for line in (
+            "assert sys.stdin.read() == ''",
+            "assert subprocess.check_output(['cat']) == b''",
+            "assert os.read(0, 100) == b''",
+        ):
+            self.run_script(line)
+
+    def test_a_program_left_running_does_not_keep_the_connection_open(self):
+        # The browser notices that the script has ended when its output ends. (os.system()
+        # passes on every open file that is not marked as private, subprocess only 0, 1 and 2.)
+        script = "\n".join([
+            "import os, sys",
+            "sys.path.insert(0, %r)" % os.path.dirname(os.path.abspath(__file__)),
+            "from fetchgate import FetchGate",
+            "fg = FetchGate()",
+            "os.system('sleep 20 & echo $! >&2')",
+        ])
+        p = subprocess.Popen([sys.executable, "-c", script], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        pid = int(p.stderr.readline())
+        try:
+            ended = threading.Event()
+            threading.Thread(target=lambda: p.stdout.read() == b"" and ended.set(), daemon=True).start()
+            self.assertTrue(ended.wait(5), "the program still holds the output of the script")
+            self.assertEqual(p.wait(timeout=5), 0)
+            os.kill(pid, 0)  # it is still running
+        finally:
+            os.kill(pid, signal.SIGKILL)
+            p.wait()
+            for stream in (p.stdin, p.stdout, p.stderr):
+                stream.close()
 
 
 # ── example.py ────────────────────────────────────────────────────────────────

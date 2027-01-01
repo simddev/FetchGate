@@ -44,9 +44,8 @@ Notes
   does not reliably wake a thread already blocked in accept().
   If a request is in flight, handle_client detects the broken pipe via
   FetchGateError and sets nm_dead; the monitor notices within POLL_INTERVAL.
-- Do not write to sys.stdout after constructing FetchGate() - it is redirected
-  to sys.stderr to protect the NM binary stream. All print() calls here go to
-  stderr, which is what the Firefox Browser Console shows.
+- stdout is the connection to Firefox. FetchGate() takes it for itself, and
+  whatever is printed here goes to stderr, which the Browser Console shows.
 - A request that gets no reply within 30 seconds is answered with an error, as
   in the Java host. Without that limit it would hold the lock for good and block
   every later caller. To change it, set the environment variable
@@ -275,6 +274,10 @@ def serve(fg: FetchGate) -> None:
                 time.sleep(BIND_RETRY_INTERVAL)
         srv.listen()
         print(f"Listening on {TCP_HOST}:{TCP_PORT}", file=sys.stderr, flush=True)
+        try:
+            fg._write({"__fg_ready": True})  # now the badge can show ON
+        except FetchGateError:
+            pass  # Firefox is gone already, which the monitor below will notice
 
         threading.Thread(
             target=_monitor_nm_pipe,
@@ -305,6 +308,4 @@ def serve(fg: FetchGate) -> None:
 
 if __name__ == "__main__":
     fg = FetchGate()
-    # FetchGate() redirects sys.stdout → sys.stderr. All print() calls below
-    # this point go to stderr - the Firefox Browser Console shows them.
     serve(fg)
